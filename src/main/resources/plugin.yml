@@ -11,7 +11,7 @@ load: STARTUP
 commands:
   antixag:
     description: Main command of AntiXag.
-    usage: /antixag <reload|status|debug|worlds|help>
+    usage: /antixag <gui|status|mode|reveal|fakeores|ores|toggle|lang|refresh|debug|worlds|reload|help>
     aliases: [antixray, axag]
     permission: antixag.admin
 

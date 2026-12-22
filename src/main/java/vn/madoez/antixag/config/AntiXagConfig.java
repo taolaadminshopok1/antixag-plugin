@@ -31,6 +31,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.logging.Logger;
 
 /**
  * Root configuration holder for AntiXag.
@@ -58,18 +59,37 @@ public final class AntiXagConfig {
     private boolean hidePlacedBlocks = true;
     private boolean protectFromExplosions = true;
     private boolean hideOnlyInSurvival = false;
+    private boolean refreshOnGamemodeChange = true;
+    private long revealDurationMillis = 300_000L;
+    private int asyncChunkThreads = 2;
+    private boolean antiDigSpam = true;
+    private int maxDigProbesPerSecond = 16;
     private Set<String> excludedWorlds = new HashSet<>();
     private WorldSettings defaults = WorldSettings.defaults();
     private final Map<String, WorldSettings> worldOverrides = new HashMap<>();
+    private final List<String> validationWarnings = new ArrayList<>();
 
     public void load(FileConfiguration config) {
+        load(config, null);
+    }
+
+    public void load(FileConfiguration config, Logger logger) {
+        validationWarnings.clear();
+
         debug = config.getBoolean("settings.debug", false);
-        language = config.getString("settings.language", "en").toLowerCase(Locale.ROOT);
+        language = config.getString("settings.language", "en").trim().toLowerCase(Locale.ROOT);
         autosaveSeconds = Math.max(0, config.getInt("settings.autosave-seconds", 60));
         restoreOnUnload = config.getBoolean("settings.restore-on-unload", true);
         hidePlacedBlocks = config.getBoolean("settings.hide-placed-blocks", true);
         protectFromExplosions = config.getBoolean("settings.protect-from-explosions", true);
         hideOnlyInSurvival = config.getBoolean("settings.hide-only-in-survival", false);
+        refreshOnGamemodeChange = config.getBoolean("settings.refresh-on-gamemode-change", true);
+        int revealSeconds = Math.max(0, config.getInt("settings.reveal-duration-seconds", 300));
+        revealDurationMillis = revealSeconds * 1000L;
+        asyncChunkThreads = Math.max(0, Math.min(16, config.getInt("settings.async-chunk-threads", 2)));
+        antiDigSpam = config.getBoolean("settings.anti-dig-spam", true);
+        maxDigProbesPerSecond = Math.max(4, Math.min(128, config.getInt("settings.max-dig-probes-per-second", 16)));
+
         excludedWorlds = new HashSet<>();
         for (String name : config.getStringList("settings.excluded-worlds")) {
             if (name != null && !name.trim().isEmpty()) {
@@ -77,7 +97,27 @@ public final class AntiXagConfig {
             }
         }
 
-        defaults = readWorldSettings(config.getConfigurationSection("defaults"), defaults);
+        WorldSettings baseFallback = WorldSettings.defaults();
+        baseFallback = new WorldSettings(
+                baseFallback.enabled(),
+                baseFallback.minY(),
+                baseFallback.maxY(),
+                baseFallback.hiddenBlocks(),
+                baseFallback.hideMode(),
+                baseFallback.revealMode(),
+                baseFallback.randomizeCamouflage(),
+                hidePlacedBlocks,
+                restoreOnUnload,
+                baseFallback.fakeOresEnabled(),
+                baseFallback.fakeOreDensity(),
+                baseFallback.fakeOres(),
+                baseFallback.overworldPalette(),
+                baseFallback.deepslatePalette(),
+                baseFallback.netherPalette(),
+                baseFallback.endPalette()
+        );
+
+        defaults = readWorldSettings("defaults", config.getConfigurationSection("defaults"), baseFallback, logger);
         worldOverrides.clear();
         ConfigurationSection worlds = config.getConfigurationSection("worlds");
         if (worlds != null) {
@@ -86,94 +126,145 @@ public final class AntiXagConfig {
                 if (section == null) {
                     continue;
                 }
-                WorldSettings resolved = readWorldSettings(section, defaults);
+                WorldSettings resolved = readWorldSettings("worlds." + key, section, defaults, logger);
                 worldOverrides.put(key.toLowerCase(Locale.ROOT), resolved);
             }
         }
     }
 
-    private WorldSettings readWorldSettings(ConfigurationSection section, WorldSettings fallback) {
+    private WorldSettings readWorldSettings(String path,
+                                            ConfigurationSection section,
+                                            WorldSettings fallback,
+                                            Logger logger) {
         if (section == null) {
             return fallback;
         }
         boolean enabled = section.getBoolean("enabled", fallback.enabled());
+        int minY = section.getInt("min-y", fallback.minY());
+        int maxY = section.getInt("max-y", fallback.maxY());
         WorldSettings.HideMode hideMode = fallback.hideMode();
         WorldSettings.RevealMode revealMode = fallback.revealMode();
         boolean randomize = section.getBoolean("camouflage.randomize", fallback.randomizeCamouflage());
         boolean placed = section.getBoolean("hide-placed-blocks", fallback.hidePlacedBlocks());
         boolean restore = section.getBoolean("restore-on-unload", fallback.restoreOnUnload());
+        boolean fakeOresEnabled = section.getBoolean("fake-ores.enabled", fallback.fakeOresEnabled());
+        double fakeOreDensity = section.getDouble("fake-ores.density", fallback.fakeOreDensity());
 
         String rawHide = section.getString("hide-mode");
         if (rawHide != null) {
             try {
                 hideMode = WorldSettings.HideMode.valueOf(rawHide.trim().toUpperCase(Locale.ROOT));
-            } catch (IllegalArgumentException ignored) {
-                // keep fallback
+            } catch (IllegalArgumentException exception) {
+                warn(logger, "Invalid hide-mode '" + rawHide + "' at " + path + ", keeping " + hideMode);
             }
         }
         String rawReveal = section.getString("reveal-mode");
         if (rawReveal != null) {
             try {
                 revealMode = WorldSettings.RevealMode.valueOf(rawReveal.trim().toUpperCase(Locale.ROOT));
-            } catch (IllegalArgumentException ignored) {
-                // keep fallback
+            } catch (IllegalArgumentException exception) {
+                warn(logger, "Invalid reveal-mode '" + rawReveal + "' at " + path + ", keeping " + revealMode);
             }
         }
 
         Set<Material> hidden = new LinkedHashSet<>();
-        List<String> rawHidden = section.getStringList("hidden-blocks");
-        if (!rawHidden.isEmpty()) {
+        if (section.isList("hidden-blocks")) {
+            List<String> rawHidden = section.getStringList("hidden-blocks");
             for (String name : rawHidden) {
-                Material material = Material.matchMaterial(name.trim().toUpperCase(Locale.ROOT));
-                if (material != null) {
-                    hidden.add(material);
+                if (name == null || name.trim().isEmpty()) {
+                    continue;
                 }
+                Material material = Material.matchMaterial(name.trim().toUpperCase(Locale.ROOT));
+                if (material == null || !material.isBlock()) {
+                    warn(logger, "Unknown/non-block hidden material '" + name + "' at " + path + ".hidden-blocks");
+                    continue;
+                }
+                hidden.add(material);
+            }
+            if (rawHidden.isEmpty()) {
+                hidden.clear();
+            } else if (hidden.isEmpty()) {
+                hidden.addAll(fallback.hiddenBlocks());
             }
         } else {
             hidden.addAll(fallback.hiddenBlocks());
         }
 
-        ConfigurationSection camouflage = section.getConfigurationSection("camouflage");
-        List<Material> overworld = readPalette(camouflage, "overworld", fallback.overworldPalette());
-        List<Material> deepslate = readPalette(camouflage, "deepslate", fallback.deepslatePalette());
-        List<Material> nether = readPalette(camouflage, "nether", fallback.netherPalette());
-        List<Material> end = readPalette(camouflage, "end", fallback.endPalette());
+        List<Material> fakeOres = readMaterialList(section.getConfigurationSection("fake-ores"),
+                "ores", path + ".fake-ores", fallback.fakeOres(), false, logger);
 
-        return new WorldSettings(enabled, hidden, hideMode, revealMode, randomize, placed, restore,
+        ConfigurationSection camouflage = section.getConfigurationSection("camouflage");
+        List<Material> overworld = readPalette(camouflage, "overworld", path + ".camouflage",
+                fallback.overworldPalette(), logger);
+        List<Material> deepslate = readPalette(camouflage, "deepslate", path + ".camouflage",
+                fallback.deepslatePalette(), logger);
+        List<Material> nether = readPalette(camouflage, "nether", path + ".camouflage",
+                fallback.netherPalette(), logger);
+        List<Material> end = readPalette(camouflage, "end", path + ".camouflage",
+                fallback.endPalette(), logger);
+
+        return new WorldSettings(enabled, minY, maxY, hidden, hideMode, revealMode,
+                randomize, placed, restore, fakeOresEnabled, fakeOreDensity, fakeOres,
                 overworld, deepslate, nether, end);
     }
 
-    private List<Material> readPalette(ConfigurationSection camouflage, String key, List<Material> fallback) {
-        if (camouflage == null) {
+    private List<Material> readPalette(ConfigurationSection camouflage,
+                                       String key,
+                                       String path,
+                                       List<Material> fallback,
+                                       Logger logger) {
+        return readMaterialList(camouflage, key, path, fallback, true, logger);
+    }
+
+    private List<Material> readMaterialList(ConfigurationSection section,
+                                            String key,
+                                            String path,
+                                            List<Material> fallback,
+                                            boolean disallowAir,
+                                            Logger logger) {
+        if (section == null || !section.isList(key)) {
             return fallback;
         }
-        List<String> raw = camouflage.getStringList(key);
-        if (raw == null || raw.isEmpty()) {
-            return fallback;
+        List<String> raw = section.getStringList(key);
+        if (raw.isEmpty()) {
+            return disallowAir ? fallback : List.of();
         }
         List<Material> result = new ArrayList<>();
         for (String name : raw) {
-            Material material = Material.matchMaterial(name.trim().toUpperCase(Locale.ROOT));
-            if (material != null && material.isBlock()) {
-                result.add(material);
+            if (name == null || name.trim().isEmpty()) {
+                continue;
             }
+            Material material = Material.matchMaterial(name.trim().toUpperCase(Locale.ROOT));
+            if (material == null || !material.isBlock() || (disallowAir && material.isAir())) {
+                warn(logger, "Invalid block material '" + name + "' at " + path + "." + key);
+                continue;
+            }
+            result.add(material);
         }
         return result.isEmpty() ? fallback : result;
+    }
+
+    private void warn(Logger logger, String message) {
+        validationWarnings.add(message);
+        if (logger != null) {
+            logger.warning(message);
+        }
     }
 
     /**
      * Resolves the effective settings for a world, taking excluded worlds and
      * per-world overrides into account.
-     *
-     * @param world the world to resolve
-     * @return the effective settings or {@code null} when the world is excluded
      */
     public WorldSettings settingsFor(World world) {
-        if (world == null || excludedWorlds.contains(world.getName().toLowerCase(Locale.ROOT))) {
+        if (world == null || isExcluded(world.getName())) {
             return null;
         }
         WorldSettings override = worldOverrides.get(world.getName().toLowerCase(Locale.ROOT));
         return override != null ? override : defaults;
+    }
+
+    public boolean isExcluded(String worldName) {
+        return worldName != null && excludedWorlds.contains(worldName.toLowerCase(Locale.ROOT));
     }
 
     public boolean debug() {
@@ -204,6 +295,26 @@ public final class AntiXagConfig {
         return hideOnlyInSurvival;
     }
 
+    public boolean refreshOnGamemodeChange() {
+        return refreshOnGamemodeChange;
+    }
+
+    public long revealDurationMillis() {
+        return revealDurationMillis;
+    }
+
+    public int asyncChunkThreads() {
+        return asyncChunkThreads;
+    }
+
+    public boolean antiDigSpam() {
+        return antiDigSpam;
+    }
+
+    public int maxDigProbesPerSecond() {
+        return maxDigProbesPerSecond;
+    }
+
     public Set<String> excludedWorlds() {
         return excludedWorlds;
     }
@@ -212,10 +323,12 @@ public final class AntiXagConfig {
         return defaults;
     }
 
+    public List<String> validationWarnings() {
+        return List.copyOf(validationWarnings);
+    }
+
     /**
      * Builds the effective default ore set from the built-in list.
-     *
-     * @return immutable set of default hidden materials
      */
     public static Set<Material> defaultHiddenBlocks() {
         Set<Material> materials = EnumSet.noneOf(Material.class);

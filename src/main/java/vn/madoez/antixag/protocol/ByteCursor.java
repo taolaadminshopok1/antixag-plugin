@@ -26,10 +26,7 @@ package vn.madoez.antixag.protocol;
  * section by section and re-encode it afterwards.</p>
  *
  * <p>The backing array grows automatically when a write would exceed its
- * capacity. This is required because the size of a rewritten chunk section is
- * not known in advance: a section that falls back to the global paletted
- * container variant needs far more bytes than the compact local variant it
- * replaces.</p>
+ * capacity.</p>
  */
 public final class ByteCursor {
 
@@ -45,58 +42,31 @@ public final class ByteCursor {
         this.position = position;
     }
 
-    /**
-     * Returns the current read/write position.
-     *
-     * @return the position inside the backing array
-     */
     public int position() {
         return position;
     }
 
-    /**
-     * Sets the current read/write position.
-     *
-     * @param position the new position
-     */
     public void position(int position) {
+        if (position < 0) {
+            throw new IllegalArgumentException("Negative position: " + position);
+        }
         this.position = position;
         ensureCapacity(0);
     }
 
-    /**
-     * Returns the number of bytes that are still available.
-     *
-     * @return the remaining byte count
-     */
     public int remaining() {
         return data.length - position;
     }
 
-    /**
-     * Checks whether at least one byte is still available.
-     *
-     * @return {@code true} when more bytes can be read
-     */
     public boolean hasRemaining() {
         return position < data.length;
     }
 
-    /**
-     * Reads a single unsigned byte.
-     *
-     * @return the value between 0 and 255
-     */
     public int readUnsignedByte() {
         require(1);
         return data[position++] & 0xFF;
     }
 
-    /**
-     * Reads a big endian signed short.
-     *
-     * @return the signed short value
-     */
     public short readShort() {
         require(2);
         int value = ((data[position] & 0xFF) << 8) | (data[position + 1] & 0xFF);
@@ -104,11 +74,6 @@ public final class ByteCursor {
         return (short) value;
     }
 
-    /**
-     * Reads a big endian long.
-     *
-     * @return the long value
-     */
     public long readLong() {
         require(8);
         long value = 0L;
@@ -118,20 +83,10 @@ public final class ByteCursor {
         return value;
     }
 
-    /**
-     * Returns the backing array of the cursor.
-     *
-     * @return the raw byte array
-     */
     public byte[] data() {
         return data;
     }
 
-    /**
-     * Reads a variable length integer.
-     *
-     * @return the decoded value
-     */
     public int readVarInt() {
         int value = 0;
         int shift = 0;
@@ -150,16 +105,31 @@ public final class ByteCursor {
     }
 
     /**
-     * Reads a length prefixed array of longs.
+     * Reads a VarInt-length-prefixed array of longs (Minecraft &lt; 1.21.5).
      *
      * @return the decoded longs
      */
     public long[] readLongArray() {
         int count = readVarInt();
+        return readFixedLongArray(count);
+    }
+
+    /**
+     * Reads a fixed number of big-endian longs (Minecraft 1.21.5+).
+     *
+     * @param count number of longs to read
+     * @return the decoded longs
+     */
+    public long[] readFixedLongArray(int count) {
         if (count < 0) {
             throw new IllegalStateException("Invalid length of a long array: " + count);
         }
-        require(count * 8);
+        long byteCount = (long) count * 8L;
+        if (byteCount > remaining()) {
+            throw new IllegalStateException("Tried to read " + byteCount
+                    + " bytes at position " + position + " but only "
+                    + remaining() + " are left");
+        }
         long[] result = new long[count];
         for (int i = 0; i < count; i++) {
             result[i] = readLong();
@@ -167,54 +137,30 @@ public final class ByteCursor {
         return result;
     }
 
-    /**
-     * Skips over the given amount of bytes.
-     *
-     * @param count the number of bytes to skip
-     */
     public void skipBytes(int count) {
+        require(count);
         position += count;
     }
 
-    /**
-     * Reads the given amount of bytes.
-     *
-     * @param count the number of bytes to read
-     * @return a copy of the read bytes
-     */
     public byte[] readBytes(int count) {
+        require(count);
         byte[] result = new byte[count];
         System.arraycopy(data, position, result, 0, count);
         position += count;
         return result;
     }
 
-    /**
-     * Writes a single unsigned byte.
-     *
-     * @param value the value to write
-     */
     public void writeUnsignedByte(int value) {
         ensureCapacity(1);
         data[position++] = (byte) value;
     }
 
-    /**
-     * Writes a big endian signed short.
-     *
-     * @param value the value to write
-     */
     public void writeShort(int value) {
         ensureCapacity(2);
         data[position++] = (byte) (value >>> 8);
         data[position++] = (byte) value;
     }
 
-    /**
-     * Writes a big endian long.
-     *
-     * @param value the value to write
-     */
     public void writeLong(long value) {
         ensureCapacity(8);
         for (int i = 7; i >= 0; i--) {
@@ -222,11 +168,6 @@ public final class ByteCursor {
         }
     }
 
-    /**
-     * Writes a variable length integer.
-     *
-     * @param value the value to write
-     */
     public void writeVarInt(int value) {
         int remaining = value;
         while (true) {
@@ -240,26 +181,22 @@ public final class ByteCursor {
         }
     }
 
-    /**
-     * Writes a raw byte array.
-     *
-     * @param bytes the bytes to write
-     */
     public void writeBytes(byte[] bytes) {
         if (bytes == null || bytes.length == 0) {
             return;
         }
-        ensureCapacity(bytes.length);
-        System.arraycopy(bytes, 0, data, position, bytes.length);
-        position += bytes.length;
+        writeBytes(bytes, 0, bytes.length);
     }
 
-    /**
-     * Makes sure that at least {@code extra} more bytes fit into the backing
-     * array. The array is reallocated when needed.
-     *
-     * @param extra the amount of additional bytes that have to fit
-     */
+    public void writeBytes(byte[] bytes, int offset, int length) {
+        if (bytes == null || length <= 0) {
+            return;
+        }
+        ensureCapacity(length);
+        System.arraycopy(bytes, offset, data, position, length);
+        position += length;
+    }
+
     public void ensureCapacity(int extra) {
         int required = position + extra;
         if (required <= data.length) {
@@ -270,20 +207,15 @@ public final class ByteCursor {
             capacity *= 2;
         }
         byte[] grown = new byte[capacity];
-        System.arraycopy(data, 0, grown, 0, position);
+        System.arraycopy(data, 0, grown, 0, Math.min(position, data.length));
         data = grown;
     }
 
-    /**
-     * Makes sure that at least {@code count} more bytes can be read.
-     *
-     * @param count the amount of bytes that have to be available
-     */
     private void require(int count) {
-        if (count < 0 || position + count > data.length) {
+        if (count < 0 || count > remaining()) {
             throw new IllegalStateException("Tried to read " + count
                     + " bytes at position " + position + " but only "
-                    + (data.length - position) + " are left");
+                    + remaining() + " are left");
         }
     }
 }

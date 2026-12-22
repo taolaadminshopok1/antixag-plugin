@@ -14,22 +14,46 @@ settings:
   # The language of the plugin messages. Available: en, vi
   language: en
 
-  # How often the plugin refreshes its internal state (in seconds).
-  # Set to 0 to disable the task.
+  # How often (in seconds) expired reveal entries are purged from memory.
+  # Set to 0 to disable periodic cleanup.
   autosave-seconds: 60
 
-  # Restores the real blocks of a chunk when a player leaves the world.
+  # Number of asynchronous ProtocolLib worker threads used for chunk obfuscation.
+  # Keeps the main server thread (TPS) completely free during Elytra chunk bursts.
+  # Set to 0 to run synchronously on the packet sender / Netty thread.
+  async-chunk-threads: 2
+
+  # Enables rate-limiting & buried-target protection against Start/Abort Dig
+  # and Nuker packet probe exploits.
+  anti-dig-spam: true
+
+  # Distinct uncompleted dig probes allowed per player per second before
+  # suppressing decoy/ore reveals. Completed breaks automatically reset debt
+  # so legitimate Efficiency V + Haste II mining is never affected.
+  max-dig-probes-per-second: 16
+
+  # Clears per-player revealed state when chunks unload, or when a player
+  # switches worlds or disconnects.
   restore-on-unload: true
 
-  # Hides ores that are placed by players. Set to false when the ores of your
-  # players should always stay visible.
+  # Hides ores that are placed by players. Set to false when player-placed
+  # ores should stay visible.
   hide-placed-blocks: true
 
-  # Prevents explosions from revealing the ores around the blast.
+  # Prevents explosions from revealing buried ores around the blast and only
+  # reveals ores that directly touch newly destroyed air blocks.
   protect-from-explosions: true
 
-  # Only hides ores while the player is in survival mode.
+  # Only hides ores while the player is in survival or adventure mode.
   hide-only-in-survival: false
+
+  # Automatically refreshes nearby chunks when a player switches gamemode
+  # while hide-only-in-survival is enabled.
+  refresh-on-gamemode-change: true
+
+  # How long (in seconds) a revealed ore remains marked as visible before
+  # expiring. Set to 0 to keep revealed until chunk reload/quit.
+  reveal-duration-seconds: 300
 
   # Worlds that are never protected by AntiXag. The names are matched
   # case insensitively.
@@ -39,7 +63,11 @@ defaults:
   # Enables or disables the protection of this group of worlds.
   enabled: true
 
-  # The ores that are hidden from x-ray clients.
+  # Inclusive vertical bounds where ore obfuscation is applied.
+  min-y: -64
+  max-y: 320
+
+  # The ores (or storage blocks) that are hidden from x-ray clients.
   hidden-blocks:
     - COAL_ORE
     - DEEPSLATE_COAL_ORE
@@ -62,50 +90,48 @@ defaults:
 
   # GRADUALLY : only hides ores that are completely buried.
   # FULL_VEIN : hides the whole vein as soon as one block of it is buried.
-  # ALL        : hides every configured ore, even exposed ones.
+  # ALL       : hides every configured ore, even exposed ones.
   hide-mode: GRADUALLY
 
   # SINGLE : only reveals the ore that became exposed.
   # VEIN   : reveals the whole vein as soon as one block becomes exposed.
   reveal-mode: SINGLE
 
-  # The blocks that are used to disguise the ores.
+  # Optional Engine Mode 2 decoy ores: injects fake ores into depth- and rock-
+  # matched buried host blocks and automatically clears them when mined.
+  fake-ores:
+    enabled: false
+    # Probability (0.01 - 0.50) of replacing an eligible buried host block.
+    density: 0.05
+    # Optional custom decoy list. Leave empty to pick automatically from
+    # hidden-blocks based on world dimension, host rock, and y-level.
+    ores: []
+
+  # The blocks that are used to disguise hidden blocks.
   camouflage:
-    # Picked randomly out of the list below. When false the first entry of the
-    # matching list is always used.
+    # Picked deterministically per position out of the list below. When false,
+    # the first entry of the matching list is always used.
     randomize: true
 
-    # Used in the overworld above y = 0.
+    # Used in the overworld at y >= 0.
     overworld:
       - STONE
       - ANDESITE
       - DIORITE
       - GRANITE
       - TUFF
-      - TUFF_ANDESITE
-      - TUFF_DIORITE
-      - TUFF_GRANITE
 
     # Used in the overworld below y = 0.
     deepslate:
       - DEEPSLATE
-      - DEEPSLATE_ANDESITE
-      - DEEPSLATE_DIORITE
-      - DEEPSLATE_GRANITE
       - TUFF
-      - TUFF_ANDESITE
-      - TUFF_DIORITE
-      - TUFF_GRANITE
 
-    # Used in the nether.
+    # Used in the nether (full-cube solid host blocks only to prevent light/sink mismatch).
     nether:
       - NETHERRACK
       - BASALT
       - BLACKSTONE
-      - NETHERRACK
-      - SOUL_SAND
       - SOUL_SOIL
-      - MAGMA_BLOCK
 
     # Used in the end.
     end:
@@ -116,8 +142,11 @@ worlds:
   # The values that are not set are inherited from the "defaults" section.
   #
   # world:
-  #   enabled: false
+  #   enabled: true
   #   hide-mode: FULL_VEIN
+  #   fake-ores:
+  #     enabled: true
+  #     density: 0.06
   #   hidden-blocks:
   #     - DIAMOND_ORE
   #     - DEEPSLATE_DIAMOND_ORE

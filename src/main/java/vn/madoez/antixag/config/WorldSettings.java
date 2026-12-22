@@ -31,21 +31,11 @@ public final class WorldSettings {
 
     /** Strategy used to decide which ores are concealed from clients. */
     public enum HideMode {
-        /**
-         * Only ores that are fully buried (no open neighbour) are concealed.
-         * Ores that are already exposed inside a cave stay visible, which keeps
-         * the world looking natural.
-         */
+        /** Only ores that are fully buried (no open neighbour) are concealed. */
         GRADUALLY,
-        /**
-         * If a single member of an ore vein is buried, the entire vein is
-         * concealed. Prevents "half a vein" from leaking the position of the
-         * remaining ores.
-         */
+        /** If a single member of an ore vein is buried, the entire vein is concealed. */
         FULL_VEIN,
-        /**
-         * Every configured ore is concealed, even when naturally exposed.
-         */
+        /** Every configured ore is concealed, even when naturally exposed. */
         ALL
     }
 
@@ -58,29 +48,41 @@ public final class WorldSettings {
     }
 
     private final boolean enabled;
+    private final int minY;
+    private final int maxY;
     private final Set<Material> hiddenBlocks;
     private final HideMode hideMode;
     private final RevealMode revealMode;
     private final boolean randomizeCamouflage;
     private final boolean hidePlacedBlocks;
     private final boolean restoreOnUnload;
+    private final boolean fakeOresEnabled;
+    private final double fakeOreDensity;
+    private final List<Material> fakeOres;
     private final List<Material> overworldPalette;
     private final List<Material> deepslatePalette;
     private final List<Material> netherPalette;
     private final List<Material> endPalette;
 
     WorldSettings(boolean enabled,
+                  int minY,
+                  int maxY,
                   Set<Material> hiddenBlocks,
                   HideMode hideMode,
                   RevealMode revealMode,
                   boolean randomizeCamouflage,
                   boolean hidePlacedBlocks,
                   boolean restoreOnUnload,
+                  boolean fakeOresEnabled,
+                  double fakeOreDensity,
+                  List<Material> fakeOres,
                   List<Material> overworldPalette,
                   List<Material> deepslatePalette,
                   List<Material> netherPalette,
                   List<Material> endPalette) {
         this.enabled = enabled;
+        this.minY = Math.min(minY, maxY);
+        this.maxY = Math.max(minY, maxY);
         this.hiddenBlocks = hiddenBlocks.isEmpty()
                 ? Collections.emptySet()
                 : Collections.unmodifiableSet(EnumSet.copyOf(hiddenBlocks));
@@ -89,6 +91,9 @@ public final class WorldSettings {
         this.randomizeCamouflage = randomizeCamouflage;
         this.hidePlacedBlocks = hidePlacedBlocks;
         this.restoreOnUnload = restoreOnUnload;
+        this.fakeOresEnabled = fakeOresEnabled;
+        this.fakeOreDensity = Math.max(0.005, Math.min(0.50, fakeOreDensity));
+        this.fakeOres = List.copyOf(fakeOres);
         this.overworldPalette = List.copyOf(overworldPalette);
         this.deepslatePalette = List.copyOf(deepslatePalette);
         this.netherPalette = List.copyOf(netherPalette);
@@ -96,13 +101,36 @@ public final class WorldSettings {
     }
 
     public static WorldSettings defaults() {
-        return new WorldSettings(true, EnumSet.noneOf(Material.class), HideMode.GRADUALLY,
-                RevealMode.SINGLE, true, true, true,
-                List.of(), List.of(), List.of(), List.of());
+        return new WorldSettings(
+                true,
+                -64,
+                320,
+                AntiXagConfig.defaultHiddenBlocks(),
+                HideMode.GRADUALLY,
+                RevealMode.SINGLE,
+                true,
+                true,
+                true,
+                false,
+                0.05,
+                List.of(),
+                List.of(Material.STONE, Material.ANDESITE, Material.DIORITE, Material.GRANITE, Material.TUFF),
+                List.of(Material.DEEPSLATE, Material.TUFF),
+                List.of(Material.NETHERRACK, Material.BASALT, Material.BLACKSTONE),
+                List.of(Material.END_STONE)
+        );
     }
 
     public boolean enabled() {
         return enabled;
+    }
+
+    public int minY() {
+        return minY;
+    }
+
+    public int maxY() {
+        return maxY;
     }
 
     public Set<Material> hiddenBlocks() {
@@ -129,6 +157,18 @@ public final class WorldSettings {
         return restoreOnUnload;
     }
 
+    public boolean fakeOresEnabled() {
+        return fakeOresEnabled;
+    }
+
+    public double fakeOreDensity() {
+        return fakeOreDensity;
+    }
+
+    public List<Material> fakeOres() {
+        return fakeOres;
+    }
+
     public List<Material> overworldPalette() {
         return overworldPalette;
     }
@@ -143,5 +183,94 @@ public final class WorldSettings {
 
     public List<Material> endPalette() {
         return endPalette;
+    }
+
+    public static Builder builder() {
+        return new Builder();
+    }
+
+    public static final class Builder {
+        private boolean enabled = true;
+        private int minY = -64;
+        private int maxY = 320;
+        private Set<Material> hiddenBlocks = AntiXagConfig.defaultHiddenBlocks();
+        private HideMode hideMode = HideMode.GRADUALLY;
+        private RevealMode revealMode = RevealMode.SINGLE;
+        private boolean randomizeCamouflage = true;
+        private boolean hidePlacedBlocks = true;
+        private boolean restoreOnUnload = true;
+        private boolean fakeOresEnabled = false;
+        private double fakeOreDensity = 0.05;
+        private List<Material> fakeOres = List.of();
+        private List<Material> overworldPalette = List.of(Material.STONE);
+        private List<Material> deepslatePalette = List.of(Material.DEEPSLATE);
+        private List<Material> netherPalette = List.of(Material.NETHERRACK);
+        private List<Material> endPalette = List.of(Material.END_STONE);
+
+        public Builder enabled(boolean enabled) {
+            this.enabled = enabled;
+            return this;
+        }
+
+        public Builder yRange(int minY, int maxY) {
+            this.minY = minY;
+            this.maxY = maxY;
+            return this;
+        }
+
+        public Builder hiddenBlocks(Set<Material> hiddenBlocks) {
+            this.hiddenBlocks = hiddenBlocks;
+            return this;
+        }
+
+        public Builder hideMode(HideMode hideMode) {
+            this.hideMode = hideMode;
+            return this;
+        }
+
+        public Builder revealMode(RevealMode revealMode) {
+            this.revealMode = revealMode;
+            return this;
+        }
+
+        public Builder randomizeCamouflage(boolean randomizeCamouflage) {
+            this.randomizeCamouflage = randomizeCamouflage;
+            return this;
+        }
+
+        public Builder hidePlacedBlocks(boolean hidePlacedBlocks) {
+            this.hidePlacedBlocks = hidePlacedBlocks;
+            return this;
+        }
+
+        public Builder restoreOnUnload(boolean restoreOnUnload) {
+            this.restoreOnUnload = restoreOnUnload;
+            return this;
+        }
+
+        public Builder fakeOres(boolean enabled, double density, List<Material> ores) {
+            this.fakeOresEnabled = enabled;
+            this.fakeOreDensity = density;
+            this.fakeOres = ores == null ? List.of() : ores;
+            return this;
+        }
+
+        public Builder palettes(List<Material> overworld,
+                                List<Material> deepslate,
+                                List<Material> nether,
+                                List<Material> end) {
+            this.overworldPalette = overworld;
+            this.deepslatePalette = deepslate;
+            this.netherPalette = nether;
+            this.endPalette = end;
+            return this;
+        }
+
+        public WorldSettings build() {
+            return new WorldSettings(enabled, minY, maxY, hiddenBlocks, hideMode, revealMode,
+                    randomizeCamouflage, hidePlacedBlocks, restoreOnUnload,
+                    fakeOresEnabled, fakeOreDensity, fakeOres,
+                    overworldPalette, deepslatePalette, netherPalette, endPalette);
+        }
     }
 }

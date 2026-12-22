@@ -24,7 +24,6 @@ import org.bukkit.Material;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
@@ -34,13 +33,11 @@ import java.util.Set;
  *
  * <p>Only blocks of the exact same material are joined. This keeps a gold
  * vein apart from an iron vein that happens to touch it.</p>
- *
- * <p>The class exists because this logic was implemented twice. One of the
- * two copies marked a neighbour as visited <em>before</em> its material was
- * known, which made the vein of that neighbour disappear completely. The
- * ore was then never hidden and an x-ray client could see it.</p>
  */
 public final class VeinGrouper {
+
+    /** Safety cap on vein flood fill size so artificial structures cannot stall chunk sends. */
+    public static final int DEFAULT_MAX_VEIN_SIZE = 512;
 
     /** The six face neighbours of a block. */
     private static final int[][] OFFSETS = {
@@ -67,33 +64,43 @@ public final class VeinGrouper {
     private VeinGrouper() {
     }
 
+    public static List<BlockPos> collect(BlockPos start,
+                                         Material material,
+                                         MaterialLookup lookup,
+                                         Set<BlockPos> visited) {
+        return collect(start, material, lookup, visited, DEFAULT_MAX_VEIN_SIZE);
+    }
+
     /**
-     * Collects the vein that contains the given position.
-     *
-     * <p>The positions that belong to the vein are added to the given set.
-     * The set is used to remember which positions were already assigned to a
-     * vein, so that the caller can start the next search at the next free
-     * position.</p>
+     * Collects the vein that contains the given position up to {@code maxSize} blocks.
      *
      * @param start    the position to start at
      * @param material the material of the vein
      * @param lookup   the accessor for the block data
      * @param visited  the positions that already belong to a vein
+     * @param maxSize  maximum blocks to include in a single vein
      * @return every position of the vein
      */
     public static List<BlockPos> collect(BlockPos start,
                                          Material material,
                                          MaterialLookup lookup,
-                                         Set<BlockPos> visited) {
+                                         Set<BlockPos> visited,
+                                         int maxSize) {
         List<BlockPos> vein = new ArrayList<>();
         Deque<BlockPos> queue = new ArrayDeque<>();
         queue.add(start);
         visited.add(start);
-        while (!queue.isEmpty()) {
+        while (!queue.isEmpty() && vein.size() < maxSize) {
             BlockPos current = queue.poll();
             vein.add(current);
+            if (vein.size() >= maxSize) {
+                break;
+            }
             for (int[] offset : OFFSETS) {
                 BlockPos neighbour = current.offset(offset[0], offset[1], offset[2]);
+                if (visited.contains(neighbour)) {
+                    continue;
+                }
                 Material other = lookup.materialAt(neighbour);
                 if (other != material) {
                     // A different material. The neighbour must not be marked

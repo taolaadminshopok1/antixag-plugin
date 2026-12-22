@@ -23,26 +23,42 @@ import com.comphenix.protocol.wrappers.WrappedBlockData;
 import org.bukkit.Material;
 
 import java.lang.reflect.Field;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
-import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Bridge between Bukkit materials and the numeric block state ids that are
- * used on the wire.
+ * Thread-safe, Zero-GC bridge between Bukkit {@link Material}s and numeric
+ * global block state IDs used on the wire.
  *
- * <p>The chunk packet stores block states as plain integers. Those integers
- * are the ids of the global block state registry of the server
- * ({@code net.minecraft.core.IdMapper}). This class resolves the mapping in
- * both directions.</p>
- *
- * <p>The lookup is implemented with plain Java reflection and matches methods
- * by their signature instead of their name. This keeps the plugin working on
- * both obfuscated (Spigot) and Mojang mapped (Paper 1.20.5+) servers without
- * any version specific code.</p>
+ * <p>On startup, precomputes dense primitive lookup arrays indexed directly by
+ * global block state ID so chunk obfuscation can classify every block in L1
+ * cache without boxing {@link Integer} keys, reflecting into NMS, or matching
+ * only default block states (catching {@code redstone_ore[lit=true]}, rotated
+ * {@code chest}/{@code barrel}/{@code shulker_box} states, and waterlogged
+ * non-occluding blocks reliably).</p>
  */
 public final class BlockStateRegistry {
+
+    /** Bit 0: block exposes adjacent ores (air, liquids, glass, stairs, slabs, sculk vein, glow lichen, etc.). */
+    public static final int FLAG_TRANSPARENT = 1;
+    /** Bit 1: Overworld stone host rock (STONE, ANDESITE, DIORITE, GRANITE). */
+    public static final int FLAG_OVERWORLD_STONE = 1 << 1;
+    /** Bit 2: Deepslate host rock (DEEPSLATE). */
+    public static final int FLAG_DEEPSLATE_HOST = 1 << 2;
+    /** Bit 3: Tuff host rock (TUFF). */
+    public static final int FLAG_TUFF_HOST = 1 << 3;
+    /** Bit 4: Nether stone host rock (NETHERRACK, BASALT, BLACKSTONE). */
+    public static final int FLAG_NETHER_HOST = 1 << 4;
+    /** Bit 5: End stone host rock (END_STONE). */
+    public static final int FLAG_END_HOST = 1 << 5;
+
+    private static final int ANY_HOST_MASK = FLAG_OVERWORLD_STONE | FLAG_DEEPSLATE_HOST
+            | FLAG_TUFF_HOST | FLAG_NETHER_HOST | FLAG_END_HOST;
 
     private final Class<?> blockClass;
     private final Class<?> blockStateClass;
@@ -53,8 +69,13 @@ public final class BlockStateRegistry {
     private final Method magicNumbersGetMaterialMethod;
     private final int registrySize;
 
-    private final Map<Material, Integer> idCache = new HashMap<>();
-    private final Map<Integer, Material> materialCache = new HashMap<>();
+    private final Map<Material, Integer> idCache = new ConcurrentHashMap<>(512);
+    private final Map<Integer, Material> materialCache = new ConcurrentHashMap<>(2048);
+    private final boolean inMemoryOnly;
+
+    /** Precomputed O(1) lookup tables indexed by global block state ID (Zero-GC hot path). */
+    private final Material[] materialTable;
+    private final byte[] flagTable;
 
     private BlockStateRegistry(Class<?> blockClass,
                                Class<?> blockStateClass,
@@ -63,7 +84,10 @@ public final class BlockStateRegistry {
                                Method stateGetBlockMethod,
                                Method magicNumbersGetBlockMethod,
                                Method magicNumbersGetMaterialMethod,
-                               int registrySize) {
+                               int registrySize,
+                               boolean inMemoryOnly,
+                               Material[] materialTable,
+                               byte[] flagTable) {
         this.blockClass = blockClass;
         this.blockStateClass = blockStateClass;
         this.stateByIdMethod = stateByIdMethod;
@@ -72,11 +96,80 @@ public final class BlockStateRegistry {
         this.magicNumbersGetBlockMethod = magicNumbersGetBlockMethod;
         this.magicNumbersGetMaterialMethod = magicNumbersGetMaterialMethod;
         this.registrySize = registrySize;
+        this.inMemoryOnly = inMemoryOnly;
+        this.materialTable = materialTable;
+        this.flagTable = flagTable;
+    }
+
+    /**
+     * Creates an in-memory registry for unit testing without a running server.
+     *
+     * @param mapping initial material-to-id mapping
+     * @return a test registry instance
+     */
+    public static BlockStateRegistry inMemory(Map<Material, Integer> mapping) {
+        int maxId = 0;
+        for (int id : mapping.values()) {
+            maxId = Math.max(maxId, id);
+        }
+        int tableLen = Math.max(mapping.size(), maxId + 1);
+        Material[] matTable = new Material[tableLen];
+        byte[] flags = new byte[tableLen];
+        BlockStateRegistry reg = new BlockStateRegistry(
+                null, null, null, null, null, null, null,
+                tableLen, true, matTable, flags);
+        for (Map.Entry<Material, Integer> entry : mapping.entrySet()) {
+            int id = entry.getValue();
+            Material mat = entry.getKey();
+            reg.idCache.put(mat, id);
+            reg.materialCache.put(id, mat);
+            if (id >= 0 && id < tableLen) {
+                matTable[id] = mat;
+                flags[id] = (byte) computeFlags(mat);
+            }
+        }
+        return reg;
+    }
+
+    /**
+     * Creates an in-memory registry mapping multiple numeric block state IDs to
+     * shared Bukkit {@link Material}s (for testing non-default block state
+     * variants such as {@code redstone_ore[lit=true]} or rotated chests).
+     */
+    public static BlockStateRegistry inMemoryStates(Map<Integer, Material> states,
+                                                    Map<Material, Integer> defaultIds) {
+        int maxId = 0;
+        for (int id : states.keySet()) {
+            maxId = Math.max(maxId, id);
+        }
+        for (int id : defaultIds.values()) {
+            maxId = Math.max(maxId, id);
+        }
+        int tableLen = Math.max(states.size(), maxId + 1);
+        Material[] matTable = new Material[tableLen];
+        byte[] flags = new byte[tableLen];
+        BlockStateRegistry reg = new BlockStateRegistry(
+                null, null, null, null, null, null, null,
+                tableLen, true, matTable, flags);
+        for (Map.Entry<Integer, Material> entry : states.entrySet()) {
+            int id = entry.getKey();
+            Material mat = entry.getValue();
+            reg.materialCache.put(id, mat);
+            reg.idCache.putIfAbsent(mat, id);
+            if (id >= 0 && id < tableLen) {
+                matTable[id] = mat;
+                flags[id] = (byte) computeFlags(mat);
+            }
+        }
+        for (Map.Entry<Material, Integer> entry : defaultIds.entrySet()) {
+            reg.idCache.put(entry.getKey(), entry.getValue());
+        }
+        return reg;
     }
 
     /**
      * Creates a registry that talks to the block state registry of the
-     * running server.
+     * running server and precomputes all block state lookup tables.
      *
      * @throws IllegalStateException when the server internals cannot be found
      */
@@ -121,28 +214,184 @@ public final class BlockStateRegistry {
                         && method.getReturnType() == Material.class,
                 "CraftMagicNumbers.getMaterial(Block)");
 
-        int size = resolveRegistrySize(blockClass);
+        int size = resolveRegistrySize(blockClass, stateById);
+        int tableSize = Math.max(0, size);
+        Material[] matTable = new Material[tableSize];
+        byte[] flags = new byte[tableSize];
 
-        return new BlockStateRegistry(blockClass, blockStateClass, stateById, getId,
-                stateGetBlock, magicGetBlock, magicGetMaterial, size);
+        BlockStateRegistry reg = new BlockStateRegistry(
+                blockClass, blockStateClass, stateById, getId,
+                stateGetBlock, magicGetBlock, magicGetMaterial,
+                size, false, matTable, flags);
+        reg.prewarmTables();
+        return reg;
+    }
+
+    private void prewarmTables() {
+        for (int id = 0; id < materialTable.length; id++) {
+            Material mat = resolveUncachedMaterial(id);
+            if (mat != null) {
+                materialTable[id] = mat;
+                flagTable[id] = (byte) computeFlags(mat);
+                materialCache.putIfAbsent(id, mat);
+            } else {
+                flagTable[id] = FLAG_TRANSPARENT;
+            }
+        }
+        // Prewarm common default material IDs as well.
+        for (Material mat : Material.values()) {
+            if (mat.isBlock()) {
+                idOf(mat);
+            }
+        }
+    }
+
+    private Material resolveUncachedMaterial(int id) {
+        try {
+            Object state = stateByIdMethod.invoke(null, id);
+            if (state == null) {
+                return null;
+            }
+            Object block = stateGetBlockMethod.invoke(state);
+            return (Material) magicNumbersGetMaterialMethod.invoke(null, block);
+        } catch (ReflectiveOperationException | RuntimeException exception) {
+            return null;
+        }
+    }
+
+    /**
+     * Computes preclassified property bitflags for a {@link Material}.
+     */
+    public static int computeFlags(Material material) {
+        if (material == null) {
+            return FLAG_TRANSPARENT;
+        }
+        int flags = 0;
+        if (isTransparentMaterial(material)) {
+            flags |= FLAG_TRANSPARENT;
+        }
+        switch (material) {
+            case STONE, ANDESITE, DIORITE, GRANITE -> flags |= FLAG_OVERWORLD_STONE;
+            case DEEPSLATE -> flags |= FLAG_DEEPSLATE_HOST;
+            case TUFF -> flags |= FLAG_TUFF_HOST;
+            case NETHERRACK, BASALT, BLACKSTONE -> flags |= FLAG_NETHER_HOST;
+            case END_STONE -> flags |= FLAG_END_HOST;
+            default -> {
+                // Keep transparent/non-host bit only.
+            }
+        }
+        return flags;
+    }
+
+    /**
+     * Checks accurately whether {@code material} does not form a solid full cube
+     * and therefore exposes adjacent ores in {@code GRADUALLY}/{@code FULL_VEIN} mode.
+     *
+     * <p>Excludes air, liquids, glass/tinted glass, stairs, slabs, sculk veins,
+     * glow lichen, copper grates, leaves, spawners, chests, slime blocks, barriers,
+     * and mangrove roots.</p>
+     */
+    public static boolean isTransparentMaterial(Material material) {
+        if (material == null) {
+            return true;
+        }
+        if (material == Material.AIR || material == Material.CAVE_AIR
+                || material == Material.VOID_AIR || material == Material.WATER
+                || material == Material.LAVA) {
+            return true;
+        }
+        if (!material.isOccluding()) {
+            return true;
+        }
+        String name = material.name();
+        return "SPAWNER".equals(name)
+                || "TRIAL_SPAWNER".equals(name)
+                || "MANGROVE_ROOTS".equals(name)
+                || "SLIME_BLOCK".equals(name)
+                || "BARRIER".equals(name)
+                || "FROSTED_ICE".equals(name)
+                || "POWDER_SNOW".equals(name)
+                || name.endsWith("_GRATE");
+    }
+
+    /**
+     * Returns whether a global block state ID exposes adjacent blocks in O(1)
+     * with zero heap allocations.
+     */
+    public boolean isTransparentId(int id) {
+        if (id < 0) {
+            return true;
+        }
+        byte[] table = this.flagTable;
+        if (id < table.length) {
+            return (table[id] & FLAG_TRANSPARENT) != 0;
+        }
+        return isTransparentMaterial(materialOf(id));
+    }
+
+    /**
+     * Returns precomputed property bitflags for a global block state ID in O(1).
+     */
+    public int flagsOfId(int id) {
+        if (id < 0) {
+            return FLAG_TRANSPARENT;
+        }
+        byte[] table = this.flagTable;
+        if (id < table.length) {
+            return table[id] & 0xFF;
+        }
+        return computeFlags(materialOf(id));
+    }
+
+    /**
+     * Returns whether the block state ID can act as a natural host rock for
+     * fake decoy ores.
+     */
+    public boolean isHostId(int id) {
+        return (flagsOfId(id) & ANY_HOST_MASK) != 0;
+    }
+
+    /**
+     * Builds a compact bitset covering <b>every block state ID</b> belonging to
+     * any material in {@code hiddenMaterials} (including non-default states like
+     * {@code redstone_ore[lit=true]}, rotated chests, barrels, or shulkers).
+     */
+    public long[] buildHiddenStateMask(Set<Material> hiddenMaterials) {
+        if (hiddenMaterials == null || hiddenMaterials.isEmpty()) {
+            return new long[0];
+        }
+        int len = Math.max(materialTable.length, registrySize);
+        if (len <= 0) {
+            return new long[0];
+        }
+        long[] mask = new long[(len + 63) >>> 6];
+        for (int id = 0; id < materialTable.length; id++) {
+            Material mat = materialTable[id];
+            if (mat != null && hiddenMaterials.contains(mat)) {
+                mask[id >>> 6] |= (1L << (id & 63));
+            }
+        }
+        for (Material mat : hiddenMaterials) {
+            int defaultId = idOf(mat);
+            if (defaultId >= 0 && (defaultId >>> 6) < mask.length) {
+                mask[defaultId >>> 6] |= (1L << (defaultId & 63));
+            }
+        }
+        return mask;
+    }
+
+    public static boolean matchesMask(long[] mask, int id) {
+        if (mask == null || id < 0) {
+            return false;
+        }
+        int word = id >>> 6;
+        return word < mask.length && (mask[word] & (1L << (id & 63))) != 0L;
     }
 
     private static boolean isStateType(Class<?> candidate, Class<?> blockStateClass) {
         return candidate == blockStateClass || blockStateClass.isAssignableFrom(candidate);
     }
 
-    /**
-     * Finds the first method that matches the given predicate.
-     *
-     * <p>Several methods of the vanilla classes may match a loose predicate.
-     * The first match is used, which is safe because all matching methods
-     * have the same signature and therefore the same behaviour.</p>
-     *
-     * @param owner      the class to inspect
-     * @param predicate  the signature of the wanted method
-     * @param description a human readable description used in the error message
-     * @return the located method
-     */
     private static Method findStatic(Class<?> owner,
                                      java.util.function.Predicate<Method> predicate,
                                      String description) {
@@ -190,27 +439,15 @@ public final class BlockStateRegistry {
     }
 
     /**
-     * Resolves the size of the global block state registry.
-     *
-     * <p>The size is only used for diagnostics. When it can not be resolved
-     * the registry still works, so a failure must not abort the start of the
-     * plugin.</p>
+     * Resolves the size of the global block state registry across both
+     * Mojang-mapped Paper and obfuscated Spigot servers.
      */
-    private static int resolveRegistrySize(Class<?> blockClass) {
+    private static int resolveRegistrySize(Class<?> blockClass, Method stateById) {
         for (Field field : blockClass.getDeclaredFields()) {
             if (!Modifier.isStatic(field.getModifiers())) {
                 continue;
             }
             Class<?> type = field.getType();
-            Method sizeMethod;
-            try {
-                sizeMethod = type.getMethod("size");
-            } catch (NoSuchMethodException exception) {
-                continue;
-            }
-            if (sizeMethod.getReturnType() != int.class) {
-                continue;
-            }
             boolean hasGetId = false;
             for (Method method : type.getMethods()) {
                 if (method.getParameterCount() == 1
@@ -229,15 +466,67 @@ public final class BlockStateRegistry {
                 if (mapper == null) {
                     continue;
                 }
-                sizeMethod.setAccessible(true);
-                return (Integer) sizeMethod.invoke(mapper);
+                // Try direct size() method (Mojang-mapped Paper 1.20.5+).
+                try {
+                    Method sizeMethod = type.getMethod("size");
+                    if (sizeMethod.getReturnType() == int.class) {
+                        sizeMethod.setAccessible(true);
+                        int size = (Integer) sizeMethod.invoke(mapper);
+                        if (size > 0) {
+                            return size;
+                        }
+                    }
+                } catch (NoSuchMethodException ignored) {
+                    // Obfuscated Spigot: inspect backing List field on IdMapper.
+                }
+                for (Field mapperField : type.getDeclaredFields()) {
+                    if (List.class.isAssignableFrom(mapperField.getType())) {
+                        mapperField.setAccessible(true);
+                        Object list = mapperField.get(mapper);
+                        if (list instanceof List<?> && !((List<?>) list).isEmpty()) {
+                            return ((List<?>) list).size();
+                        }
+                    }
+                }
             } catch (ReflectiveOperationException | RuntimeException ignored) {
-                // Try the next candidate.
+                // Try next field.
             }
         }
-        // The size is only informational, so the plugin keeps working when
-        // the registry does not expose it.
-        return 0;
+
+        // Last-resort binary search over Block.stateById(int) when obfuscated.
+        return probeRegistrySize(stateById);
+    }
+
+    private static boolean hasState(Method stateById, int id) {
+        try {
+            return stateById.invoke(null, id) != null;
+        } catch (InvocationTargetException | IllegalAccessException | RuntimeException exception) {
+            return false;
+        }
+    }
+
+    private static int probeRegistrySize(Method stateById) {
+        if (!hasState(stateById, 0)) {
+            return 0;
+        }
+        int low = 1;
+        int high = 1;
+        while (high < (1 << 20)) {
+            if (!hasState(stateById, high)) {
+                break;
+            }
+            low = high;
+            high <<= 1;
+        }
+        while (low + 1 < high) {
+            int mid = (low + high) >>> 1;
+            if (hasState(stateById, mid)) {
+                low = mid;
+            } else {
+                high = mid;
+            }
+        }
+        return low + 1;
     }
 
     /**
@@ -254,10 +543,13 @@ public final class BlockStateRegistry {
         if (cached != null) {
             return cached;
         }
+        if (inMemoryOnly) {
+            return -1;
+        }
         int id;
         try {
             Object state = WrappedBlockData.createData(material).getHandle();
-            id = ((Integer) getIdMethod.invoke(null, state));
+            id = (Integer) getIdMethod.invoke(null, state);
         } catch (ReflectiveOperationException | RuntimeException exception) {
             return -1;
         }
@@ -272,52 +564,45 @@ public final class BlockStateRegistry {
      * @return the material, or {@code null} when the id is unknown
      */
     public Material materialOf(int id) {
+        if (id < 0) {
+            return null;
+        }
+        Material[] table = this.materialTable;
+        if (id < table.length) {
+            Material entry = table[id];
+            if (entry != null) {
+                return entry;
+            }
+        }
         Material cached = materialCache.get(id);
         if (cached != null) {
             return cached;
         }
-        Material material;
-        try {
-            Object state = stateByIdMethod.invoke(null, id);
-            if (state == null) {
-                return null;
-            }
-            Object block = stateGetBlockMethod.invoke(state);
-            material = (Material) magicNumbersGetMaterialMethod.invoke(null, block);
-        } catch (ReflectiveOperationException | RuntimeException exception) {
+        if (inMemoryOnly) {
             return null;
         }
+        Material material = resolveUncachedMaterial(id);
         if (material != null) {
             materialCache.put(id, material);
         }
         return material;
     }
 
-    /**
-     * Returns the size of the global block state registry.
-     *
-     * @return the number of registered block states
-     */
     public int registrySize() {
         return registrySize;
     }
 
     /**
      * Returns the amount of bits that are required to address a single entry
-     * of the global registry.
-     *
-     * @return the ceiling of the binary logarithm of the registry size
+     * of the global registry (minimum 15 for modern MC when size is unresolved).
      */
     public int globalBits() {
-        return ceilLog2(Math.max(registrySize, 1));
+        if (registrySize <= 0) {
+            return 15;
+        }
+        return ceilLog2(registrySize);
     }
 
-    /**
-     * Computes the ceiling of the binary logarithm.
-     *
-     * @param value the value to inspect
-     * @return {@code ceil(log2(value))}, at least 1
-     */
     public static int ceilLog2(int value) {
         if (value <= 1) {
             return 1;
@@ -325,20 +610,10 @@ public final class BlockStateRegistry {
         return 32 - Integer.numberOfLeadingZeros(value - 1);
     }
 
-    /**
-     * Returns the class that represents a block state on this server.
-     *
-     * @return the block state class
-     */
     public Class<?> blockStateClass() {
         return blockStateClass;
     }
 
-    /**
-     * Returns the class that represents a block on this server.
-     *
-     * @return the block class
-     */
     public Class<?> blockClass() {
         return blockClass;
     }

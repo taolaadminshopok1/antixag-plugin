@@ -1,0 +1,87 @@
+name: Build & Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Optional release tag to create or publish (e.g. v2026.2.0)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+          cache: 'maven'
+
+      - name: Run unit tests & package shaded JAR
+        run: mvn -B clean test package
+
+      - name: Locate built AntiXag JAR
+        id: artifact
+        run: |
+          JAR_FILE=$(find target -maxdepth 1 -type f -name 'AntiXag-*.jar' ! -name 'original-*' | head -n 1)
+          if [ -z "$JAR_FILE" ]; then
+            echo "Error: Could not find shaded AntiXag-*.jar inside target/"
+            exit 1
+          fi
+          echo "jar_path=$JAR_FILE" >> "$GITHUB_OUTPUT"
+          echo "jar_name=$(basename "$JAR_FILE")" >> "$GITHUB_OUTPUT"
+          ls -lh "$JAR_FILE"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.artifact.outputs.jar_name }}
+          path: ${{ steps.artifact.outputs.jar_path }}
+
+      - name: Create or publish GitHub Release with JAR
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          JAR_PATH="${{ steps.artifact.outputs.jar_path }}"
+          VERSION="${TAG#v}"
+          TITLE="AntiXag ${VERSION}"
+
+          EXISTING_ID=$(gh api "repos/${{ github.repository }}/releases" \
+            --jq "[.[] | select(.tag_name == \"$TAG\")] | .[0].id // empty")
+
+          if [ -n "$EXISTING_ID" ]; then
+            echo "Found existing release id=$EXISTING_ID for tag=$TAG; uploading asset & publishing..."
+            gh release upload "$TAG" "$JAR_PATH" --clobber
+            gh release edit "$TAG" --draft=false --title "$TITLE"
+          elif [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            gh release create "$TAG" "$JAR_PATH" \
+              --target "${{ github.sha }}" \
+              --title "$TITLE" \
+              --generate-notes
+          else
+            gh release create "$TAG" "$JAR_PATH" \
+              --title "$TITLE" \
+              --generate-notes
+          fi

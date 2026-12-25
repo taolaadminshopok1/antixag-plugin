@@ -19,6 +19,7 @@ package vn.madoez.antixag.gui;
 
 import vn.madoez.antixag.AntiXagPlugin;
 import vn.madoez.antixag.config.WorldSettings;
+import vn.madoez.antixag.engine.MsptThrottle;
 import vn.madoez.antixag.lang.Messages;
 
 import org.bukkit.Bukkit;
@@ -36,7 +37,6 @@ import org.bukkit.inventory.ItemFlag;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.meta.ItemMeta;
 
-import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashSet;
@@ -45,12 +45,9 @@ import java.util.Locale;
 import java.util.Set;
 
 /**
- * Bilingual interactive chest GUI for managing AntiXag conveniently in-game.
- *
- * <p>Uses a dedicated {@link MenuHolder} so inventory clicks cannot be spoofed
- * and supports all Minecraft versions 1.20.2 through 26.x without hardcoded
- * legacy enchantment enum names.</p>
+ * Bilingual in-game chest GUI for managing AntiXag v2026.2.0 settings.
  */
+@SuppressWarnings("deprecation")
 public final class AntiXagGui implements Listener {
 
     private static final List<Material> PRESET_BLOCKS = List.of(
@@ -65,28 +62,17 @@ public final class AntiXagGui implements Listener {
             Material.EMERALD_ORE, Material.DEEPSLATE_EMERALD_ORE,
             Material.ANCIENT_DEBRIS,
             Material.RAW_IRON_BLOCK, Material.RAW_GOLD_BLOCK, Material.RAW_COPPER_BLOCK,
-            Material.GILDED_BLACKSTONE, Material.BUDDING_AMETHYST,
             Material.CHEST, Material.TRAPPED_CHEST, Material.BARREL,
             Material.ENDER_CHEST, Material.SHULKER_BOX, Material.SPAWNER,
-            Material.HOPPER, Material.FURNACE, Material.BLAST_FURNACE,
+            Material.TRIAL_SPAWNER, Material.VAULT,
             Material.DIAMOND_BLOCK, Material.EMERALD_BLOCK, Material.GOLD_BLOCK,
             Material.IRON_BLOCK, Material.NETHERITE_BLOCK
     );
-
-    private static final Method GLINT_OVERRIDE_METHOD = resolveGlintMethod();
 
     private final AntiXagPlugin plugin;
 
     public AntiXagGui(AntiXagPlugin plugin) {
         this.plugin = plugin;
-    }
-
-    private static Method resolveGlintMethod() {
-        try {
-            return ItemMeta.class.getMethod("setEnchantmentGlintOverride", Boolean.class);
-        } catch (NoSuchMethodException ignored) {
-            return null;
-        }
     }
 
     public void openMain(Player player) {
@@ -96,8 +82,8 @@ public final class AntiXagGui implements Listener {
     public void openMain(Player player, String targetSection) {
         boolean vi = isVietnamese();
         String scope = targetSection == null ? "defaults" : targetSection;
-        String title = Messages.colorize("&c&lAntiXag &8» &f"
-                + ("defaults".equals(scope) ? (vi ? "Cấu Hình Chung" : "Global Settings") : scope));
+        String title = Messages.colorize("&#EF4444&lAntiXag &8| &f"
+                + ("defaults".equals(scope) ? (vi ? "Cau Hinh Chung" : "Global Settings") : scope));
 
         MenuHolder holder = new MenuHolder(PageType.MAIN, scope, List.of());
         Inventory inv = Bukkit.createInventory(holder, 27, title);
@@ -109,79 +95,81 @@ public final class AntiXagGui implements Listener {
         World currentWorld = player.getWorld();
         WorldSettings currentWorldSettings = plugin.config().settingsFor(currentWorld);
         boolean currentWorldEnabled = currentWorldSettings != null && currentWorldSettings.enabled();
+        MsptThrottle throttle = plugin.msptThrottle();
 
         // Slot 10: Current World quick toggle
         inv.setItem(10, item(
                 currentWorldEnabled ? Material.GRASS_BLOCK : Material.BARRIER,
-                vi ? "&aThế Giới Hiện Tại: &f" + currentWorld.getName()
+                vi ? "&aThe Gioi Hien Tai: &f" + currentWorld.getName()
                         : "&aCurrent World: &f" + currentWorld.getName(),
                 Arrays.asList(
-                        statusLine(vi ? "Trạng thái" : "Status", currentWorldEnabled, vi),
+                        statusLine(vi ? "Trang thai" : "Status", currentWorldEnabled, vi),
                         currentWorldSettings == null
-                                ? Messages.colorize(vi ? "&eĐang nằm trong excluded-worlds" : "&eIn excluded-worlds")
-                                : Messages.colorize(vi ? "&7Nhấn để Bật/Tắt bảo vệ" : "&7Click to toggle protection")
+                                ? Messages.colorize(vi ? "&eDang nam trong excluded-worlds" : "&eIn excluded-worlds")
+                                : Messages.colorize(vi ? "&7Nhan de Bat/Tat bao ve" : "&7Click to toggle protection")
                 ),
                 currentWorldEnabled
         ));
 
-        // Slot 11: Hide Mode
+        // Slot 11: Engine Mode (HIDE / DECOY / OFF)
+        WorldSettings.EngineMode activeMode = throttle.effectiveMode(settings.engineMode());
         inv.setItem(11, item(
                 Material.DEEPSLATE_DIAMOND_ORE,
-                vi ? "&bChế Độ Ẩn (Hide Mode): &f" + settings.hideMode().name()
-                        : "&bHide Mode: &f" + settings.hideMode().name(),
+                vi ? "&bChe Do Engine: &f" + settings.engineMode().name()
+                        : "&bEngine Mode: &f" + settings.engineMode().name(),
                 Arrays.asList(
-                        "&7• GRADUALLY: " + (vi ? "Chỉ ẩn quặng bị lấp kín" : "Only buried ores"),
-                        "&7• FULL_VEIN: " + (vi ? "Ẩn cả mạch nếu 1 khối bị che" : "Entire vein if any buried"),
-                        "&7• ALL: " + (vi ? "Ẩn toàn bộ quặng kể cả lộ thiên" : "All configured ores"),
+                        "&7- HIDE: " + (vi ? "An quang bi che kin (Mode 1)" : "Hide occluded ores (Mode 1)"),
+                        "&7- DECOY: " + (vi ? "An quang + tao mach gia (Mode 2)" : "Hide ores + fake decoy veins (Mode 2)"),
+                        "&7- OFF: " + (vi ? "Tat bao ve" : "Disable protection"),
+                        "&fActive: &a" + activeMode.name(),
                         "",
-                        vi ? "&eNhấn để chuyển chế độ" : "&eClick to cycle mode"
+                        vi ? "&eNhan de chuyen che do" : "&eClick to cycle engine mode"
                 ),
-                true
+                settings.engineMode() != WorldSettings.EngineMode.OFF
         ));
 
         // Slot 12: Reveal Mode
         inv.setItem(12, item(
                 Material.IRON_PICKAXE,
-                vi ? "&eChế Độ Hiện (Reveal): &f" + settings.revealMode().name()
+                vi ? "&eChe Do Hien: &f" + settings.revealMode().name()
                         : "&eReveal Mode: &f" + settings.revealMode().name(),
                 Arrays.asList(
-                        "&7• SINGLE: " + (vi ? "Hiện từng viên bị lộ" : "Only exposed ore"),
-                        "&7• VEIN: " + (vi ? "Hiện cả mạch khi chạm vào" : "Whole vein on expose"),
+                        "&7- SINGLE: " + (vi ? "Hien tung khoi trong ban kinh" : "Update within update-radius"),
+                        "&7- VEIN: " + (vi ? "Hien ca mach khi lo" : "Reveal full vein when exposed"),
                         "",
-                        vi ? "&eNhấn để chuyển chế độ" : "&eClick to cycle reveal"
+                        vi ? "&eNhan de chuyen che do" : "&eClick to cycle reveal mode"
                 ),
                 false
         ));
 
-        // Slot 13: Fake Ores (Engine Mode 2)
-        boolean fakeOn = settings.fakeOresEnabled();
+        // Slot 13: Decoy quick toggle
+        boolean decoyOn = settings.engineMode() == WorldSettings.EngineMode.DECOY;
         inv.setItem(13, item(
-                fakeOn ? Material.ANCIENT_DEBRIS : Material.STONE,
-                vi ? "&dQuặng Giả (Mode 2): " + onOff(fakeOn, vi)
-                        : "&dFake Ores (Mode 2): " + onOff(fakeOn, vi),
+                decoyOn ? Material.ANCIENT_DEBRIS : Material.STONE,
+                vi ? "&dChe Do Decoy (Mode 2): " + onOff(decoyOn, vi)
+                        : "&dDecoy Mode (Mode 2): " + onOff(decoyOn, vi),
                 Arrays.asList(
-                        vi ? "&7Chèn quặng giả vào đá ngầm để chống"
-                                : "&7Injects decoy ores into buried stone",
-                        vi ? "&7Baritone/ESP. Tự xóa trước khi đào!"
-                                : "&7to blind Baritone/ESP. Auto-cleared on mine!",
-                        vi ? "&fMật độ: &e" + Math.round(settings.fakeOreDensity() * 100) + "%"
+                        vi ? "&7Tao mach quang gia trong da ngam."
+                                : "&7Injects deterministic vein-shaped decoys.",
+                        vi ? "&fMat do: &e" + Math.round(settings.fakeOreDensity() * 100) + "%"
                                 : "&fDensity: &e" + Math.round(settings.fakeOreDensity() * 100) + "%",
+                        vi ? "&fDai Y: &e" + settings.decoyMinY() + ".." + settings.decoyMaxY()
+                                : "&fY-Range: &e" + settings.decoyMinY() + ".." + settings.decoyMaxY(),
                         "",
-                        vi ? "&eNhấn để Bật/Tắt" : "&eClick to toggle"
+                        vi ? "&eNhan de Bat/Tat" : "&eClick to toggle"
                 ),
-                fakeOn
+                decoyOn
         ));
 
         // Slot 14: Hidden Blocks Editor
         inv.setItem(14, item(
                 Material.DIAMOND_ORE,
-                vi ? "&6Danh Sách Khối Ẩn (&f" + settings.hiddenBlocks().size() + "&6)"
+                vi ? "&6Danh Sach Khoi An (&f" + settings.hiddenBlocks().size() + "&6)"
                         : "&6Hidden Blocks (&f" + settings.hiddenBlocks().size() + "&6)",
                 Arrays.asList(
-                        vi ? "&7Thêm hoặc xóa quặng, rương, spawner..."
-                                : "&7Add or remove ores, chests, spawners...",
+                        vi ? "&7Them hoac xoa khoi an" : "&7Add or remove hidden blocks",
                         "",
-                        vi ? "&eNhấn để mở bộ chọn" : "&eClick to open editor"
+                        vi ? "&eNhan de mo bo chon" : "&eClick to open editor"
                 ),
                 false
         ));
@@ -189,33 +177,31 @@ public final class AntiXagGui implements Listener {
         // Slot 15: Worlds Manager
         inv.setItem(15, item(
                 Material.FILLED_MAP,
-                vi ? "&3Quản Lý Thế Giới (&f" + Bukkit.getWorlds().size() + "&3)"
+                vi ? "&3Quan Ly The Gioi (&f" + Bukkit.getWorlds().size() + "&3)"
                         : "&3Worlds Manager (&f" + Bukkit.getWorlds().size() + "&3)",
                 Arrays.asList(
-                        vi ? "&7Xem và chỉnh riêng từng thế giới"
-                                : "&7Inspect & customize each world",
+                        vi ? "&7Xem va chinh rieng tung the gioi" : "&7Inspect and configure worlds",
                         "",
-                        vi ? "&eNhấn để mở danh sách thế giới" : "&eClick to open worlds"
+                        vi ? "&eNhan de mo danh sach" : "&eClick to open worlds"
                 ),
                 false
         ));
 
         // Slot 16: Live Diagnostics
-        String pipeline = plugin.isAsyncActive()
-                ? "async (" + plugin.config().asyncChunkThreads() + "t)"
-                : "inline";
         inv.setItem(16, item(
                 Material.SPYGLASS,
-                vi ? "&aThống Kê Hoạt Động" : "&aLive Statistics",
+                vi ? "&aThong Ke Hoat Dong" : "&aLive Telemetry",
                 Arrays.asList(
-                        (vi ? "&fPhiên bản MC: &a" : "&fMC Version: &a") + plugin.serverVersion(),
-                        (vi ? "&fĐịnh dạng gói: &a" : "&fWire format: &a") + plugin.wireFormat().describe(),
-                        (vi ? "&fLuồng xử lý: &a" : "&fChunk pipeline: &a") + pipeline,
-                        (vi ? "&fChunk đã xử lý: &a" : "&fChunks processed: &a") + plugin.chunksProcessed(),
-                        (vi ? "&fQuặng đã ẩn: &a" : "&fOres hidden: &a") + plugin.oresHidden(),
-                        (vi ? "&fQuặng giả: &a" : "&fDecoy ores: &a") + plugin.fakeOresPlaced(),
-                        (vi ? "&fThời gian TB: &a" : "&fAvg time: &a")
-                                + String.format(Locale.ROOT, "%.3fms", plugin.averageChunkMillis())
+                        "&fPacketEvents: &a" + plugin.packetEvents().statusSummary(),
+                        "&fMSPT: &a" + String.format(Locale.ROOT, "%.2fms", throttle.lastMspt())
+                                + " &7(" + throttle.statusLabel() + ")",
+                        (vi ? "&fToc do: &a" : "&fRate: &a")
+                                + String.format(Locale.ROOT, "%.1f chunks/s", plugin.chunksPerSecond()),
+                        (vi ? "&fThoi gian TB: &a" : "&fAvg time: &a")
+                                + String.format(Locale.ROOT, "%.1fus", plugin.averageChunkMicros()),
+                        (vi ? "&fChunk da xu ly: &a" : "&fChunks: &a") + plugin.chunksProcessed(),
+                        (vi ? "&fQuang da an: &a" : "&fOres hidden: &a") + plugin.oresHidden(),
+                        (vi ? "&fQuang gia: &a" : "&fDecoys: &a") + plugin.fakeOresPlaced()
                 ),
                 false
         ));
@@ -223,51 +209,51 @@ public final class AntiXagGui implements Listener {
         // Bottom row toggles
         inv.setItem(19, toggleItem(
                 Material.COBBLESTONE,
-                vi ? "Ẩn Quặng Người Chơi Đặt" : "Hide Placed Blocks",
+                vi ? "An Khoi Nguoi Choi Dat" : "Hide Placed Blocks",
                 plugin.config().hidePlacedBlocks(),
                 vi
         ));
 
         inv.setItem(20, toggleItem(
                 Material.TNT,
-                vi ? "Chống Lộ Khi Nổ" : "Protect From Explosions",
+                vi ? "Chong Lo Khi No" : "Protect From Explosions",
                 plugin.config().protectFromExplosions(),
                 vi
         ));
 
         inv.setItem(21, toggleItem(
                 Material.IRON_CHESTPLATE,
-                vi ? "Chỉ Ẩn Ở Survival" : "Hide Only In Survival",
-                plugin.config().hideOnlyInSurvival(),
+                vi ? "Bo Qua Creative" : "Bypass Creative",
+                plugin.config().bypassCreative(),
                 vi
         ));
 
         inv.setItem(22, item(
                 Material.BOOK,
-                vi ? "&fNgôn Ngữ: &aTiếng Việt (VI)" : "&fLanguage: &aEnglish (EN)",
-                List.of(vi ? "&eNhấn để đổi sang English" : "&eClick to switch to Tiếng Việt"),
+                vi ? "&fNgon Ngu: &aTieng Viet (VI)" : "&fLanguage: &aEnglish (EN)",
+                List.of(vi ? "&eNhan de doi sang English" : "&eClick to switch to Vietnamese"),
                 false
         ));
 
         inv.setItem(23, toggleItem(
                 Material.REDSTONE_TORCH,
-                vi ? "Chế Độ Gỡ Lỗi (Debug)" : "Debug Mode",
+                vi ? "Che Do Go Loi (Debug)" : "Debug Mode",
                 plugin.config().debug(),
                 vi
         ));
 
         inv.setItem(24, item(
                 Material.ENDER_EYE,
-                vi ? "&bLàm Mới Chunk Xung Quanh" : "&bRefresh Nearby Chunks",
-                List.of(vi ? "&7Áp dụng thay đổi ngay lập tức (bán kính 4)"
-                        : "&7Apply config changes immediately (radius 4)"),
+                vi ? "&bLam Moi Chunk Xung Quanh" : "&bRefresh Nearby Chunks",
+                List.of(vi ? "&7Ap dung thay doi ngay (ban kinh 4)"
+                        : "&7Apply changes immediately (radius 4)"),
                 false
         ));
 
         inv.setItem(25, item(
                 Material.NETHER_STAR,
-                vi ? "&aTải Lại Cấu Hình (Reload)" : "&aReload Configuration",
-                List.of(vi ? "&7Đọc lại config.yml & messages" : "&7Reloads config.yml & language files"),
+                vi ? "&aTai Lai Cau Hinh (Reload)" : "&aReload Configuration",
+                List.of(vi ? "&7Doc lai config.yml va messages" : "&7Reloads config.yml and messages"),
                 false
         ));
 
@@ -279,8 +265,8 @@ public final class AntiXagGui implements Listener {
         List<World> worlds = Bukkit.getWorlds();
         int rows = Math.max(3, Math.min(6, (worlds.size() + 8) / 9 + 1));
         int size = rows * 9;
-        String title = Messages.colorize("&c&lAntiXag &8» &f"
-                + (vi ? "Danh Sách Thế Giới" : "Worlds"));
+        String title = Messages.colorize("&#EF4444&lAntiXag &8| &f"
+                + (vi ? "Danh Sach The Gioi" : "Worlds"));
 
         List<String> worldNames = new ArrayList<>();
         for (World w : worlds) {
@@ -303,7 +289,7 @@ public final class AntiXagGui implements Listener {
                 inv.setItem(i, item(
                         Material.BARRIER,
                         "&e" + world.getName(),
-                        List.of(vi ? "&cĐang nằm trong excluded-worlds"
+                        List.of(vi ? "&cNam trong excluded-worlds"
                                 : "&cExcluded via settings.excluded-worlds"),
                         false
                 ));
@@ -312,15 +298,13 @@ public final class AntiXagGui implements Listener {
                         icon,
                         (ws.enabled() ? "&a" : "&c") + world.getName(),
                         Arrays.asList(
-                                statusLine(vi ? "Bảo vệ" : "Enabled", ws.enabled(), vi),
-                                Messages.colorize("&fHide: &b" + ws.hideMode().name()),
-                                Messages.colorize("&fReveal: &e" + ws.revealMode().name()),
-                                Messages.colorize("&fFake Ores: " + onOff(ws.fakeOresEnabled(), vi)),
-                                Messages.colorize("&fY-Range: &7" + ws.minY() + " .. " + ws.maxY()),
+                                statusLine(vi ? "Bao ve" : "Enabled", ws.enabled(), vi),
+                                Messages.colorize("&fMode: &b" + ws.engineMode().name()),
+                                Messages.colorize("&fY-Range: &7" + ws.minY() + ".." + ws.maxY()),
+                                Messages.colorize("&fStorage Hiding: " + onOff(ws.storageHidingEnabled(), vi)),
                                 "",
-                                Messages.colorize(vi ? "&eChuột trái: &7Bật/Tắt" : "&eLeft-click: &7Enable/Disable"),
-                                Messages.colorize(vi ? "&eChuột phải: &7Đổi HideMode" : "&eRight-click: &7Cycle HideMode"),
-                                Messages.colorize(vi ? "&eShift+Click: &7Bật/Tắt Quặng Giả" : "&eShift-click: &7Toggle Fake Ores")
+                                Messages.colorize(vi ? "&eChuot trai: &7Doi HIDE/DECOY/OFF"
+                                        : "&eLeft-click: &7Cycle HIDE/DECOY/OFF")
                         ),
                         ws.enabled()
                 ));
@@ -329,8 +313,8 @@ public final class AntiXagGui implements Listener {
 
         inv.setItem(size - 5, item(
                 Material.ARROW,
-                vi ? "&eQuay Lại" : "&eBack",
-                List.of(vi ? "&7Về menu chính" : "&7Return to main menu"),
+                vi ? "&eQuay Lai" : "&eBack",
+                List.of(vi ? "&7Ve menu chinh" : "&7Return to main menu"),
                 false
         ));
 
@@ -347,8 +331,8 @@ public final class AntiXagGui implements Listener {
         List<Material> items = new ArrayList<>(ordered);
 
         int size = 54;
-        String title = Messages.colorize("&c&lAntiXag &8» &f"
-                + (vi ? "Chọn Khối Ẩn" : "Hidden Blocks"));
+        String title = Messages.colorize("&#EF4444&lAntiXag &8| &f"
+                + (vi ? "Chon Khoi An" : "Hidden Blocks"));
 
         List<String> names = new ArrayList<>();
         for (Material m : items) {
@@ -364,10 +348,10 @@ public final class AntiXagGui implements Listener {
             boolean active = settings.hiddenBlocks().contains(mat);
             inv.setItem(i, item(
                     mat.isItem() ? mat : Material.STONE,
-                    (active ? "&a✔ " : "&c✘ ") + mat.name(),
+                    (active ? "&a[ON] " : "&c[OFF] ") + mat.name(),
                     List.of(
-                            statusLine(vi ? "Trạng thái" : "State", active, vi),
-                            Messages.colorize(vi ? "&eNhấn để Thêm/Xóa" : "&eClick to toggle")
+                            statusLine(vi ? "Trang thai" : "State", active, vi),
+                            Messages.colorize(vi ? "&eNhan de Them/Xoa" : "&eClick to toggle")
                     ),
                     active
             ));
@@ -378,8 +362,8 @@ public final class AntiXagGui implements Listener {
         }
         inv.setItem(49, item(
                 Material.ARROW,
-                vi ? "&eQuay Lại" : "&eBack",
-                List.of(vi ? "&7Về menu chính" : "&7Return to main menu"),
+                vi ? "&eQuay Lai" : "&eBack",
+                List.of(vi ? "&7Ve menu chinh" : "&7Return to main menu"),
                 false
         ));
 
@@ -435,10 +419,8 @@ public final class AntiXagGui implements Listener {
                 }
             }
             case 11 -> {
-                WorldSettings.HideMode current = resolveSettings(scope).hideMode();
-                WorldSettings.HideMode[] values = WorldSettings.HideMode.values();
-                WorldSettings.HideMode next = values[(current.ordinal() + 1) % values.length];
-                plugin.setHideMode(scope, next);
+                WorldSettings.EngineMode next = nextEngineMode(resolveSettings(scope).engineMode());
+                plugin.setEngineMode(scope, next);
                 plugin.messages().send(player, "mode-updated", next.name(), scope);
                 openMain(player, scope);
             }
@@ -448,13 +430,15 @@ public final class AntiXagGui implements Listener {
                         ? WorldSettings.RevealMode.VEIN
                         : WorldSettings.RevealMode.SINGLE;
                 plugin.setRevealMode(scope, next);
-                plugin.messages().send(player, "reveal-updated", next.name(), scope);
                 openMain(player, scope);
             }
             case 13 -> {
-                boolean next = !resolveSettings(scope).fakeOresEnabled();
-                plugin.setFakeOresEnabled(scope, next);
-                plugin.messages().send(player, "fakeores-updated", next ? "ON" : "OFF", scope);
+                boolean nextDecoy = resolveSettings(scope).engineMode() != WorldSettings.EngineMode.DECOY;
+                WorldSettings.EngineMode mode = nextDecoy
+                        ? WorldSettings.EngineMode.DECOY
+                        : WorldSettings.EngineMode.HIDE;
+                plugin.setEngineMode(scope, mode);
+                plugin.messages().send(player, "mode-updated", mode.name(), scope);
                 openMain(player, scope);
             }
             case 14 -> openOres(player, scope);
@@ -468,7 +452,7 @@ public final class AntiXagGui implements Listener {
                 openMain(player, scope);
             }
             case 21 -> {
-                plugin.setBooleanSetting("settings.hide-only-in-survival", !plugin.config().hideOnlyInSurvival());
+                plugin.setBooleanSetting("settings.bypass-creative", !plugin.config().bypassCreative());
                 openMain(player, scope);
             }
             case 22 -> {
@@ -518,20 +502,9 @@ public final class AntiXagGui implements Listener {
             plugin.messages().send(player, "world-excluded", worldName);
             return;
         }
-        if (click.isShiftClick()) {
-            boolean next = !ws.fakeOresEnabled();
-            plugin.setFakeOresEnabled(worldName, next);
-            plugin.messages().send(player, "fakeores-updated", next ? "ON" : "OFF", worldName);
-        } else if (click.isRightClick()) {
-            WorldSettings.HideMode[] values = WorldSettings.HideMode.values();
-            WorldSettings.HideMode next = values[(ws.hideMode().ordinal() + 1) % values.length];
-            plugin.setHideMode(worldName, next);
-            plugin.messages().send(player, "mode-updated", next.name(), worldName);
-        } else {
-            boolean next = !ws.enabled();
-            plugin.setWorldEnabled(worldName, next);
-            plugin.messages().send(player, next ? "world-toggled-on" : "world-toggled-off", worldName);
-        }
+        WorldSettings.EngineMode next = nextEngineMode(ws.engineMode());
+        plugin.setEngineMode(worldName, next);
+        plugin.messages().send(player, "mode-updated", next.name(), worldName);
         openWorlds(player);
     }
 
@@ -558,6 +531,14 @@ public final class AntiXagGui implements Listener {
         openOres(player, holder.targetSection);
     }
 
+    private static WorldSettings.EngineMode nextEngineMode(WorldSettings.EngineMode current) {
+        return switch (current) {
+            case HIDE -> WorldSettings.EngineMode.DECOY;
+            case DECOY -> WorldSettings.EngineMode.OFF;
+            case OFF -> WorldSettings.EngineMode.HIDE;
+        };
+    }
+
     private WorldSettings resolveSettings(String scope) {
         if ("defaults".equalsIgnoreCase(scope)) {
             return plugin.config().defaults();
@@ -576,9 +557,9 @@ public final class AntiXagGui implements Listener {
 
     private String onOff(boolean enabled, boolean vi) {
         if (enabled) {
-            return vi ? "&aBẬT" : "&aON";
+            return vi ? "&aBAT" : "&aON";
         }
-        return vi ? "&cTẮT" : "&cOFF";
+        return vi ? "&cTAT" : "&cOFF";
     }
 
     private void fillBorder(Inventory inv) {
@@ -596,7 +577,7 @@ public final class AntiXagGui implements Listener {
         return item(
                 material,
                 "&f" + name + ": " + onOff(state, vi),
-                List.of(vi ? "&eNhấn để Bật/Tắt" : "&eClick to toggle"),
+                List.of(vi ? "&eNhan de Bat/Tat" : "&eClick to toggle"),
                 state
         );
     }
@@ -614,12 +595,8 @@ public final class AntiXagGui implements Listener {
                 meta.setLore(colored);
             }
             meta.addItemFlags(ItemFlag.values());
-            if (glint && GLINT_OVERRIDE_METHOD != null) {
-                try {
-                    GLINT_OVERRIDE_METHOD.invoke(meta, Boolean.TRUE);
-                } catch (ReflectiveOperationException | RuntimeException ignored) {
-                    // Fallback gracefully on 1.20.2 - 1.20.4.
-                }
+            if (glint) {
+                meta.setEnchantmentGlintOverride(Boolean.TRUE);
             }
             stack.setItemMeta(meta);
         }

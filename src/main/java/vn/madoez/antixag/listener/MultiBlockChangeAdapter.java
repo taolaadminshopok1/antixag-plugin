@@ -19,252 +19,150 @@ package vn.madoez.antixag.listener;
 
 import vn.madoez.antixag.AntiXagPlugin;
 import vn.madoez.antixag.config.WorldSettings;
-import vn.madoez.antixag.engine.Camouflage;
-import vn.madoez.antixag.protocol.BlockStateRegistry;
+import vn.madoez.antixag.protocol.PlayerContextCache;
+import vn.madoez.antixag.protocol.WorldLookupTable;
 
-import com.comphenix.protocol.PacketType;
-import com.comphenix.protocol.events.ListenerPriority;
-import com.comphenix.protocol.events.PacketAdapter;
-import com.comphenix.protocol.events.PacketContainer;
-import com.comphenix.protocol.events.PacketEvent;
-import com.comphenix.protocol.wrappers.BlockPosition;
-import com.comphenix.protocol.wrappers.MultiBlockChangeInfo;
-import com.comphenix.protocol.wrappers.WrappedBlockData;
+import com.github.retrooper.packetevents.event.PacketListenerAbstract;
+import com.github.retrooper.packetevents.event.PacketListenerPriority;
+import com.github.retrooper.packetevents.event.PacketSendEvent;
+import com.github.retrooper.packetevents.protocol.packettype.PacketType;
+import com.github.retrooper.packetevents.protocol.player.User;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerMultiBlockChange;
 
-import org.bukkit.Bukkit;
-import org.bukkit.GameMode;
-import org.bukkit.Material;
-import org.bukkit.World;
-import org.bukkit.entity.Player;
-
-import java.util.Arrays;
+import java.util.UUID;
 
 /**
- * Rewrites batched block change packets ({@code ClientboundSectionBlocksUpdatePacket}).
- *
- * <p>Supports Minecraft 1.16.2+ section-based multi-block packets
- * ({@code SectionPosition + short[] + WrappedBlockData[]}) as well as legacy
- * wrappers, clones packets before modification to protect bypass players, and
- * reuses cached camouflage {@link WrappedBlockData} wrappers.</p>
+ * PacketEvents 2.x listener adapting outgoing {@code MULTI_BLOCK_CHANGE}
+ * packets in place on Netty I/O threads with zero Bukkit {@code World}/{@code Block}
+ * API calls and zero intermediate array allocations.
  */
-public final class MultiBlockChangeAdapter extends PacketAdapter {
+public final class MultiBlockChangeAdapter extends PacketListenerAbstract {
+
+    /** Predicate identifying positions that must not be concealed (already revealed or player-placed). */
+    @FunctionalInterface
+    public interface PositionSkipCheck {
+        boolean shouldSkip(int x, int y, int z, boolean isStorage);
+    }
 
     private final AntiXagPlugin plugin;
-    private final BlockStateRegistry registry;
 
-    public MultiBlockChangeAdapter(AntiXagPlugin plugin, BlockStateRegistry registry) {
-        super(plugin, ListenerPriority.LOW, PacketType.Play.Server.MULTI_BLOCK_CHANGE);
+    public MultiBlockChangeAdapter(AntiXagPlugin plugin) {
+        super(PacketListenerPriority.LOW);
         this.plugin = plugin;
-        this.registry = registry;
     }
 
     @Override
-    public void onPacketSending(PacketEvent event) {
-        if (event.isCancelled()) {
+    public void onPacketSend(PacketSendEvent event) {
+        if (event.isCancelled() || event.getPacketType() != PacketType.Play.Server.MULTI_BLOCK_CHANGE) {
+            return;
+        }
+        User user = event.getUser();
+        if (user == null || user.getUUID() == null) {
+            return;
+        }
+        UUID playerId = user.getUUID();
+        PlayerContextCache.PlayerContext ctx = plugin.playerContexts().get(playerId);
+        if (ctx == null || ctx.isBypassed(plugin.config())) {
             return;
         }
 
-        Player player = event.getPlayer();
-        if (player == null) {
-            return;
-        }
-        if (plugin.isBypassedCached(player)) {
-            return;
-        }
-
-        World world = player.getWorld();
-        WorldSettings settings = plugin.config().settingsFor(world);
+        WorldSettings settings = plugin.config().settingsForWorldName(ctx.worldName());
         if (settings == null || !settings.enabled()) {
             return;
         }
-        if (plugin.config().hideOnlyInSurvival() && player.getGameMode() != GameMode.SURVIVAL) {
+        if (plugin.msptThrottle().effectiveMode(settings.engineMode()) == WorldSettings.EngineMode.OFF) {
             return;
         }
 
-        PacketContainer packet = event.getPacket();
+        WorldLookupTable table = plugin.obfuscator().lookupTable(settings, ctx.environment());
+        if (!table.hasAnyTargets()) {
+            return;
+        }
 
-        if (packet.getBlockDataArrays().size() > 0
-                && packet.getShortArrays().size() > 0
-                && packet.getSectionPositions().size() > 0) {
-            handleModernPacket(event, packet, player, world, settings);
-        } else {
-            handleLegacyPacket(event, packet, player, world, settings);
+        WrapperPlayServerMultiBlockChange wrapper = new WrapperPlayServerMultiBlockChange(event);
+        WrapperPlayServerMultiBlockChange.EncodedBlock[] blocks = wrapper.getBlocks();
+        if (blocks == null || blocks.length == 0) {
+            return;
+        }
+
+        UUID worldId = ctx.worldId();
+        double radiusSq = (double) settings.storageRevealRadius() * settings.storageRevealRadius();
+
+        int rewritten = adaptEncodedBlocks(
+                blocks,
+                table,
+                settings,
+                plugin.sessionSalt(),
+                (x, y, z, isStorage) -> {
+                    if (plugin.revealer().isRevealed(playerId, worldId, x, y, z)) {
+                        return true;
+                    }
+                    if (!settings.hidePlacedBlocks() && plugin.isPlayerPlaced(worldId, x, y, z)) {
+                        return true;
+                    }
+                    if (isStorage) {
+                        double dx = (x + 0.5) - ctx.x();
+                        double dy = (y + 0.5) - ctx.y();
+                        double dz = (z + 0.5) - ctx.z();
+                        return dx * dx + dy * dy + dz * dz <= radiusSq
+                                && !plugin.storageTracker().isTrackedHidden(worldId, x, y, z);
+                    }
+                    return false;
+                });
+
+        if (rewritten > 0) {
+            event.markForReEncode(true);
+            plugin.countOres(rewritten);
+            if (plugin.config().debug()) {
+                plugin.debug("Hid " + rewritten + " targets in MULTI_BLOCK_CHANGE for " + ctx.name());
+            }
         }
     }
 
-    private void handleModernPacket(PacketEvent event,
-                                    PacketContainer packet,
-                                    Player player,
-                                    World world,
-                                    WorldSettings settings) {
-        BlockPosition sectionPos;
-        short[] positions;
-        WrappedBlockData[] data;
-        try {
-            sectionPos = packet.getSectionPositions().read(0);
-            positions = packet.getShortArrays().read(0);
-            data = packet.getBlockDataArrays().read(0);
-        } catch (RuntimeException exception) {
-            return;
+    /**
+     * Pure, zero-allocation in-place adaptation of PacketEvents
+     * {@link WrapperPlayServerMultiBlockChange.EncodedBlock} entries.
+     *
+     * @return number of entries rewritten to camouflage state IDs
+     */
+    public static int adaptEncodedBlocks(WrapperPlayServerMultiBlockChange.EncodedBlock[] blocks,
+                                         WorldLookupTable table,
+                                         WorldSettings settings,
+                                         long salt,
+                                         PositionSkipCheck skipCheck) {
+        if (blocks == null || blocks.length == 0 || table == null || settings == null || !settings.enabled()) {
+            return 0;
         }
-        if (sectionPos == null || positions == null || data == null || data.length == 0) {
-            return;
-        }
-
-        int baseX = sectionPos.getX() << 4;
-        int baseY = sectionPos.getY() << 4;
-        int baseZ = sectionPos.getZ() << 4;
-        if (baseY + 15 < settings.minY() || baseY > settings.maxY()) {
-            return;
-        }
-
-        int count = Math.min(positions.length, data.length);
-        WrappedBlockData[] updated = null;
+        int minY = settings.minY();
+        int maxY = settings.maxY();
         int rewritten = 0;
 
-        for (int i = 0; i < count; i++) {
-            WrappedBlockData entry = data[i];
+        for (int i = 0; i < blocks.length; i++) {
+            WrapperPlayServerMultiBlockChange.EncodedBlock entry = blocks[i];
             if (entry == null) {
                 continue;
             }
-            Material material = entry.getType();
-            if (!settings.hiddenBlocks().contains(material)) {
+            int blockId = entry.getBlockId();
+            if (!table.isHiddenTarget(blockId)) {
                 continue;
             }
-
-            short packed = positions[i];
-            int x = baseX + ((packed >>> 8) & 0xF);
-            int z = baseZ + ((packed >>> 4) & 0xF);
-            int y = baseY + (packed & 0xF);
-            if (y < settings.minY() || y > settings.maxY()) {
+            boolean isStorage = table.isStorageTarget(blockId);
+            int y = entry.getY();
+            if (!isStorage && (y < minY || y > maxY)) {
                 continue;
             }
-
-            if (plugin.revealer().isRevealed(player.getUniqueId(), world.getUID(), x, y, z)) {
+            int x = entry.getX();
+            int z = entry.getZ();
+            if (skipCheck != null && skipCheck.shouldSkip(x, y, z, isStorage)) {
                 continue;
             }
-            if (!settings.hidePlacedBlocks() && plugin.isPlayerPlaced(world.getUID(), x, y, z)) {
+            int replacementId = table.replacementFor(blockId, x, y, z, salt);
+            if (replacementId < 0 || replacementId == blockId) {
                 continue;
             }
-            if (settings.hideMode() == WorldSettings.HideMode.GRADUALLY && isPrimaryThreadSafe()) {
-                if (!BlockChangeAdapter.isBuriedInWorld(world, x, y, z)) {
-                    continue;
-                }
-            }
-
-            Material camouflage = Camouflage.forOre(settings, world.getEnvironment(), material,
-                    x, y, z, plugin.sessionSalt());
-            if (registry.idOf(camouflage) < 0) {
-                continue;
-            }
-
-            if (updated == null) {
-                updated = Arrays.copyOf(data, data.length);
-            }
-            updated[i] = plugin.revealer().cachedWrapped(camouflage);
+            entry.setBlockId(replacementId);
             rewritten++;
         }
-
-        if (rewritten > 0 && updated != null) {
-            try {
-                PacketContainer cloned = packet.shallowClone();
-                cloned.getBlockDataArrays().write(0, updated);
-                event.setPacket(cloned);
-            } catch (RuntimeException exception) {
-                try {
-                    packet.getBlockDataArrays().write(0, updated);
-                } catch (RuntimeException nested) {
-                    plugin.debug("Unable to write modern multi-block change packet: "
-                            + nested.getMessage());
-                    return;
-                }
-            }
-            plugin.countOres(rewritten);
-            if (plugin.config().debug()) {
-                plugin.debug("Hid " + rewritten + " ores in multi-block change for "
-                        + player.getName());
-            }
-        }
-    }
-
-    @SuppressWarnings("deprecation")
-    private void handleLegacyPacket(PacketEvent event,
-                                    PacketContainer packet,
-                                    Player player,
-                                    World world,
-                                    WorldSettings settings) {
-        MultiBlockChangeInfo[] records;
-        try {
-            records = packet.getMultiBlockChangeInfoArrays().read(0);
-        } catch (RuntimeException exception) {
-            return;
-        }
-        if (records == null || records.length == 0) {
-            return;
-        }
-
-        MultiBlockChangeInfo[] updated = null;
-        int rewritten = 0;
-
-        for (int i = 0; i < records.length; i++) {
-            MultiBlockChangeInfo record = records[i];
-            if (record == null) {
-                continue;
-            }
-            WrappedBlockData data;
-            try {
-                data = record.getData();
-            } catch (RuntimeException exception) {
-                continue;
-            }
-            if (data == null) {
-                continue;
-            }
-            Material material = data.getType();
-            if (!settings.hiddenBlocks().contains(material)) {
-                continue;
-            }
-            int x = record.getAbsoluteX();
-            int y = record.getY();
-            int z = record.getAbsoluteZ();
-            if (y < settings.minY() || y > settings.maxY()) {
-                continue;
-            }
-            if (plugin.revealer().isRevealed(player.getUniqueId(), world.getUID(), x, y, z)) {
-                continue;
-            }
-            Material camouflage = Camouflage.forOre(settings, world.getEnvironment(), material,
-                    x, y, z, plugin.sessionSalt());
-            if (registry.idOf(camouflage) < 0) {
-                continue;
-            }
-            if (updated == null) {
-                updated = Arrays.copyOf(records, records.length);
-            }
-            updated[i] = new MultiBlockChangeInfo(record.getLocation(world),
-                    plugin.revealer().cachedWrapped(camouflage));
-            rewritten++;
-        }
-
-        if (rewritten > 0 && updated != null) {
-            try {
-                PacketContainer cloned = packet.shallowClone();
-                cloned.getMultiBlockChangeInfoArrays().write(0, updated);
-                event.setPacket(cloned);
-            } catch (RuntimeException exception) {
-                try {
-                    packet.getMultiBlockChangeInfoArrays().write(0, updated);
-                } catch (RuntimeException nested) {
-                    plugin.debug("Unable to write legacy multi-block change packet: "
-                            + nested.getMessage());
-                    return;
-                }
-            }
-            plugin.countOres(rewritten);
-        }
-    }
-
-    private static boolean isPrimaryThreadSafe() {
-        return Bukkit.getServer() == null || Bukkit.isPrimaryThread();
+        return rewritten;
     }
 }

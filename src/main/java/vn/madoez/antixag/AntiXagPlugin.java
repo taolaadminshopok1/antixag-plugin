@@ -21,6 +21,7 @@ import vn.madoez.antixag.command.AntiXagCommand;
 import vn.madoez.antixag.config.AntiXagConfig;
 import vn.madoez.antixag.config.WorldSettings;
 import vn.madoez.antixag.engine.Camouflage;
+import vn.madoez.antixag.engine.MsptThrottle;
 import vn.madoez.antixag.gui.AntiXagGui;
 import vn.madoez.antixag.lang.Messages;
 import vn.madoez.antixag.listener.BlockChangeAdapter;
@@ -32,13 +33,11 @@ import vn.madoez.antixag.listener.TileEntityAdapter;
 import vn.madoez.antixag.protocol.BlockStateRegistry;
 import vn.madoez.antixag.protocol.ChunkBorderCache;
 import vn.madoez.antixag.protocol.ChunkObfuscator;
+import vn.madoez.antixag.protocol.HiddenStorageTracker;
+import vn.madoez.antixag.protocol.PacketEventsLifecycle;
+import vn.madoez.antixag.protocol.PlayerContextCache;
 import vn.madoez.antixag.protocol.ServerVersion;
 import vn.madoez.antixag.util.BlockPos;
-
-import com.comphenix.protocol.AsynchronousManager;
-import com.comphenix.protocol.ProtocolLibrary;
-import com.comphenix.protocol.ProtocolManager;
-import com.comphenix.protocol.async.AsyncListenerHandler;
 
 import org.bukkit.Bukkit;
 import org.bukkit.Chunk;
@@ -66,11 +65,12 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * The entry point of the AntiXag plugin.
+ * Main entrypoint for AntiXag v2026.2.0 (PacketEvents 2.x, Paper/Purpur 1.21.x).
  *
- * <p>AntiXag hides ores and protected block entities from x-ray clients using
- * asynchronous Zero-GC packet rewriting while guarding against dig-spam
- * probes and high-speed mining ghost blocks.</p>
+ * <p>Uses the external PacketEvents plugin strictly via
+ * {@link PacketEventsLifecycle} without ever invoking
+ * {@code PacketEvents.setAPI()}, {@code load()}, {@code init()}, or
+ * {@code terminate()}.</p>
  */
 public final class AntiXagPlugin extends JavaPlugin {
 
@@ -78,6 +78,12 @@ public final class AntiXagPlugin extends JavaPlugin {
     private static final int MAX_PLACED_PER_CHUNK = 512;
 
     private final AntiXagConfig config = new AntiXagConfig();
+    private final PacketEventsLifecycle packetEvents = new PacketEventsLifecycle();
+    private final PlayerContextCache playerContexts = new PlayerContextCache();
+    private final ChunkBorderCache borderCache = new ChunkBorderCache();
+    private final HiddenStorageTracker storageTracker = new HiddenStorageTracker();
+    private final MsptThrottle msptThrottle = new MsptThrottle(true, 42.0, 36.0, 3);
+
     private final AtomicLong chunksProcessed = new AtomicLong();
     private final AtomicLong chunksSkipped = new AtomicLong();
     private final AtomicLong oresHidden = new AtomicLong();
@@ -85,22 +91,19 @@ public final class AntiXagPlugin extends JavaPlugin {
     private final AtomicLong totalObfuscationNanos = new AtomicLong();
     private final long sessionSalt = new SecureRandom().nextLong();
 
+    // Rolling 1-second chunk throughput telemetry
+    private final AtomicLong chunksInCurrentWindow = new AtomicLong();
+    private volatile double recentChunksPerSecond = 0.0;
+    private volatile long lastRateSampleNanos = System.nanoTime();
+
     /** World UUID -> ChunkKey -> placed BlockPos set (O(1) lookup per chunk). */
     private final Map<UUID, Map<Long, Set<BlockPos>>> playerPlacedBlocks = new ConcurrentHashMap<>();
 
-    /** Lock-free bypass permission cache safe to query from ProtocolLib async workers. */
-    private final Map<UUID, Boolean> bypassCache = new ConcurrentHashMap<>();
-
-    private final ChunkBorderCache borderCache = new ChunkBorderCache();
-
-    private ServerVersion serverVersion = ServerVersion.V1_20_2;
-    private ServerVersion.ChunkWireFormat wireFormat = ServerVersion.ChunkWireFormat.V1_20_2;
+    private ServerVersion serverVersion = ServerVersion.V1_21_5;
+    private ServerVersion.ChunkWireFormat wireFormat = ServerVersion.ChunkWireFormat.V1_21_5;
     private Messages messages;
     private BlockStateRegistry registry;
     private ChunkObfuscator obfuscator;
-    private ProtocolManager protocolManager;
-    private AsyncListenerHandler asyncChunkHandler;
-    private boolean asyncActive;
     private ChunkPacketListener chunkListener;
     private BlockChangeAdapter blockChangeAdapter;
     private MultiBlockChangeAdapter multiBlockChangeAdapter;
@@ -109,6 +112,8 @@ public final class AntiXagPlugin extends JavaPlugin {
     private BlockListener blockListener;
     private AntiXagGui gui;
     private BukkitTask cleanupTask;
+    private BukkitTask monitorTask;
+    private BukkitTask proximityTask;
 
     @Override
     public void onEnable() {
@@ -127,31 +132,34 @@ public final class AntiXagPlugin extends JavaPlugin {
 
         AntiXagCommand.registerPermissions(this);
 
-        if (!setupProtocolLib()) {
-            getLogger().severe("ProtocolLib was not found. AntiXag cannot run without it.");
+        // External PacketEvents lifecycle guard (never calls setAPI/load/init/terminate).
+        if (!packetEvents.isReady()) {
+            getLogger().severe("PacketEvents is missing or not initialized ("
+                    + packetEvents.statusSummary() + "). AntiXag cannot start.");
             getServer().getPluginManager().disablePlugin(this);
             return;
         }
 
         try {
-            registry = BlockStateRegistry.create();
+            registry = BlockStateRegistry.create(packetEvents);
         } catch (RuntimeException exception) {
-            getLogger().severe("Unable to resolve the block state registry: " + exception.getMessage());
-            getLogger().severe("AntiXag requires a modern Paper or Spigot server (1.20.2+).");
+            getLogger().severe("Failed to build PacketEvents block state lookup table: "
+                    + exception.getMessage());
             getServer().getPluginManager().disablePlugin(this);
             return;
         }
 
         obfuscator = new ChunkObfuscator(registry, new Random(), sessionSalt, wireFormat);
+        prewarmWorldLookupTables();
 
         chunkListener = new ChunkPacketListener(this, obfuscator);
         blockChangeAdapter = new BlockChangeAdapter(this, registry);
-        multiBlockChangeAdapter = new MultiBlockChangeAdapter(this, registry);
+        multiBlockChangeAdapter = new MultiBlockChangeAdapter(this);
         tileEntityAdapter = new TileEntityAdapter(this);
         digGuardListener = new DigGuardListener(this);
 
-        warmOnlineBypassCache();
-        registerProtocolListeners();
+        playerContexts.warmOnlinePlayers();
+        registerPacketListeners();
 
         blockListener = new BlockListener(this);
         getServer().getPluginManager().registerEvents(blockListener, this);
@@ -160,26 +168,20 @@ public final class AntiXagPlugin extends JavaPlugin {
         getServer().getPluginManager().registerEvents(gui, this);
 
         registerCommand();
-        scheduleCleanupTask();
+        scheduleBackgroundTasks();
 
-        getLogger().info("AntiXag " + getDescription().getVersion() + " enabled (MC "
-                + serverVersion + ", " + wireFormat.describe()
-                + ", chunkPipeline=" + (asyncActive ? "async/" + config.asyncChunkThreads() + "t" : "inline")
-                + ").");
-        getLogger().info("Block state registry contains " + registry.registrySize() + " states.");
+        logStartupReport();
     }
 
     @Override
     public void onDisable() {
-        if (cleanupTask != null) {
-            cleanupTask.cancel();
-            cleanupTask = null;
-        }
-        unregisterProtocolListeners();
+        cancelTasks();
+        packetEvents.unregisterAll();
         getServer().getScheduler().cancelTasks(this);
         playerPlacedBlocks.clear();
-        bypassCache.clear();
+        playerContexts.clear();
         borderCache.clearAll();
+        storageTracker.clearAll();
         Camouflage.clearCaches();
         if (obfuscator != null) {
             obfuscator.clearCaches();
@@ -187,82 +189,67 @@ public final class AntiXagPlugin extends JavaPlugin {
         if (digGuardListener != null) {
             digGuardListener.clearAll();
         }
-        getLogger().info("AntiXag has been disabled.");
+        getLogger().info("AntiXag disabled cleanly (PacketEvents listeners unregistered).");
     }
 
-    private void registerProtocolListeners() {
-        if (protocolManager == null) {
+    private void registerPacketListeners() {
+        packetEvents.unregisterAll();
+        if (!packetEvents.isReady()) {
             return;
         }
-        asyncActive = false;
-        int asyncThreads = config.asyncChunkThreads();
-        if (asyncThreads > 0) {
-            try {
-                AsynchronousManager asyncManager = protocolManager.getAsynchronousManager();
-                asyncChunkHandler = asyncManager.registerAsyncHandler(chunkListener);
-                asyncChunkHandler.start(asyncThreads);
-                asyncActive = true;
-            } catch (Throwable throwable) {
-                getLogger().warning("ProtocolLib async handler unavailable ("
-                        + throwable.getMessage() + "); falling back to inline chunk listener.");
-                if (asyncChunkHandler != null) {
-                    try {
-                        protocolManager.getAsynchronousManager().unregisterAsyncHandler(asyncChunkHandler);
-                    } catch (Throwable ignored) {
-                    }
-                    asyncChunkHandler = null;
+        packetEvents.register(chunkListener);
+        packetEvents.register(blockChangeAdapter);
+        packetEvents.register(multiBlockChangeAdapter);
+        packetEvents.register(tileEntityAdapter);
+        packetEvents.register(digGuardListener);
+    }
+
+    private void prewarmWorldLookupTables() {
+        if (obfuscator == null || Bukkit.getServer() == null) {
+            return;
+        }
+        for (World world : Bukkit.getWorlds()) {
+            WorldSettings ws = config.settingsFor(world);
+            if (ws != null && ws.enabled()) {
+                obfuscator.lookupTable(ws, world.getEnvironment());
+            }
+        }
+    }
+
+    private void logStartupReport() {
+        List<String> worldModes = new ArrayList<>();
+        for (World world : Bukkit.getWorlds()) {
+            WorldSettings ws = config.settingsFor(world);
+            if (ws == null) {
+                worldModes.add(world.getName() + "=EXCLUDED");
+            } else {
+                String tag = ws.enabled() ? ws.engineMode().name() : "OFF";
+                if (ws.storageHidingEnabled()) {
+                    tag += "+STORAGE";
                 }
-                protocolManager.addPacketListener(chunkListener);
-            }
-        } else {
-            protocolManager.addPacketListener(chunkListener);
-        }
-
-        protocolManager.addPacketListener(blockChangeAdapter);
-        protocolManager.addPacketListener(multiBlockChangeAdapter);
-        protocolManager.addPacketListener(tileEntityAdapter);
-        protocolManager.addPacketListener(digGuardListener);
-    }
-
-    private void unregisterProtocolListeners() {
-        asyncActive = false;
-        if (protocolManager == null) {
-            return;
-        }
-        try {
-            if (asyncChunkHandler != null) {
-                protocolManager.getAsynchronousManager().unregisterAsyncHandler(asyncChunkHandler);
-                asyncChunkHandler = null;
-            }
-            protocolManager.getAsynchronousManager().unregisterAsyncHandlers(this);
-        } catch (Throwable ignored) {
-        }
-        protocolManager.removePacketListeners(this);
-    }
-
-    private boolean setupProtocolLib() {
-        try {
-            protocolManager = ProtocolLibrary.getProtocolManager();
-            return true;
-        } catch (Throwable throwable) {
-            Plugin plugin = Bukkit.getPluginManager().getPlugin("ProtocolLib");
-            if (plugin == null || !plugin.isEnabled()) {
-                return false;
-            }
-            try {
-                protocolManager = ProtocolLibrary.getProtocolManager();
-                return true;
-            } catch (Throwable nested) {
-                protocolManager = null;
-                return false;
+                worldModes.add(world.getName() + "=" + tag);
             }
         }
+        String worldsLine = worldModes.isEmpty() ? "none" : String.join(", ", worldModes);
+        String vniacStatus = isVniacPresent() ? "detected" : "absent";
+        String report = String.format(Locale.ROOT,
+                "AntiXag v%s enabled | Paper %s | Java %s | PacketEvents %s | States: %d | MSPT throttle: %s (%.1fms) | VNIAC: %s | Worlds: [%s]",
+                getPluginMeta().getVersion(),
+                Bukkit.getMinecraftVersion(),
+                System.getProperty("java.version"),
+                packetEvents.statusSummary(),
+                registry.registrySize(),
+                config.msptThrottleEnabled() ? "ON" : "OFF",
+                config.msptThresholdMs(),
+                vniacStatus,
+                worldsLine);
+        getLogger().info(report);
     }
 
     private void registerCommand() {
         PluginCommand command = getCommand("antixag");
         if (command == null) {
-            getLogger().warning("The command antixag is missing from plugin.yml.");
+            getLogger().warning("Command 'antixag' is missing from plugin.yml.");
             return;
         }
         AntiXagCommand executor = new AntiXagCommand(this, messages);
@@ -274,32 +261,83 @@ public final class AntiXagPlugin extends JavaPlugin {
         reloadConfig();
         getConfig().options().copyDefaults(true);
         config.load(getConfig(), getLogger());
+        msptThrottle.configure(
+                config.msptThrottleEnabled(),
+                config.msptThresholdMs(),
+                config.msptRecoverMs(),
+                config.msptRecoverySamples());
     }
 
-    private void scheduleCleanupTask() {
+    private void cancelTasks() {
         if (cleanupTask != null) {
             cleanupTask.cancel();
             cleanupTask = null;
         }
-        int intervalSeconds = config.autosaveSeconds();
-        if (intervalSeconds <= 0) {
-            return;
+        if (monitorTask != null) {
+            monitorTask.cancel();
+            monitorTask = null;
         }
-        long periodTicks = intervalSeconds * 20L;
-        cleanupTask = getServer().getScheduler().runTaskTimer(this, () -> {
-            if (blockChangeAdapter != null) {
-                int purged = blockChangeAdapter.purgeExpired();
-                if (purged > 0 && config.debug()) {
-                    debug("Purged " + purged + " expired reveal entries.");
-                }
+        if (proximityTask != null) {
+            proximityTask.cancel();
+            proximityTask = null;
+        }
+    }
+
+    private void scheduleBackgroundTasks() {
+        cancelTasks();
+
+        // 1-second MSPT throttle + chunks/sec sampler (main thread).
+        lastRateSampleNanos = System.nanoTime();
+        chunksInCurrentWindow.set(0);
+        monitorTask = getServer().getScheduler().runTaskTimer(this, () -> {
+            long now = System.nanoTime();
+            long elapsedNanos = Math.max(1L, now - lastRateSampleNanos);
+            lastRateSampleNanos = now;
+            long count = chunksInCurrentWindow.getAndSet(0);
+            recentChunksPerSecond = (count * 1_000_000_000.0) / elapsedNanos;
+
+            double mspt = readServerMspt();
+            boolean changed = msptThrottle.sample(mspt);
+            if (changed) {
+                getLogger().info(String.format(Locale.ROOT,
+                        "MSPT throttle state changed to %s (MSPT=%.2fms, threshold=%.1fms).",
+                        msptThrottle.statusLabel(), mspt, msptThrottle.thresholdMs()));
             }
-            warmOnlineBypassCache();
-        }, periodTicks, periodTicks);
+        }, 20L, 20L);
+
+        // 0.5-second main-thread proximity storage/LOS reveal scan (no-op when 0 tracked).
+        proximityTask = getServer().getScheduler().runTaskTimer(this, () -> {
+            if (blockChangeAdapter != null) {
+                blockChangeAdapter.tickProximityStorageReveal();
+            }
+        }, 10L, 10L);
+
+        int intervalSeconds = config.autosaveSeconds();
+        if (intervalSeconds > 0) {
+            long periodTicks = intervalSeconds * 20L;
+            cleanupTask = getServer().getScheduler().runTaskTimer(this, () -> {
+                if (blockChangeAdapter != null) {
+                    int purged = blockChangeAdapter.purgeExpired();
+                    if (purged > 0 && config.debug()) {
+                        debug("Purged " + purged + " expired reveal entries.");
+                    }
+                }
+                playerContexts.warmOnlinePlayers();
+            }, periodTicks, periodTicks);
+        }
+    }
+
+    private static double readServerMspt() {
+        try {
+            return Bukkit.getAverageTickTime();
+        } catch (Throwable ignored) {
+            return 0.0;
+        }
     }
 
     /**
-     * Reloads configuration, language files, and engine lookup caches cleanly
-     * while preserving active player reveal state.
+     * Reloads configuration, language files, lookup tables, and packet listeners
+     * cleanly while preserving active player reveal state.
      */
     public void reloadEverything() {
         loadConfiguration();
@@ -307,19 +345,20 @@ public final class AntiXagPlugin extends JavaPlugin {
         if (messages != null) {
             messages.load(config.language());
         }
-        if (registry != null) {
-            unregisterProtocolListeners();
+        if (registry != null && packetEvents.isReady()) {
+            packetEvents.unregisterAll();
             obfuscator = new ChunkObfuscator(registry, new Random(), sessionSalt, wireFormat);
+            prewarmWorldLookupTables();
             chunkListener = new ChunkPacketListener(this, obfuscator);
             if (blockChangeAdapter == null) {
                 blockChangeAdapter = new BlockChangeAdapter(this, registry);
             }
-            multiBlockChangeAdapter = new MultiBlockChangeAdapter(this, registry);
+            multiBlockChangeAdapter = new MultiBlockChangeAdapter(this);
             tileEntityAdapter = new TileEntityAdapter(this);
             digGuardListener = new DigGuardListener(this);
 
-            warmOnlineBypassCache();
-            registerProtocolListeners();
+            playerContexts.warmOnlinePlayers();
+            registerPacketListeners();
 
             if (blockListener != null) {
                 HandlerList.unregisterAll(blockListener);
@@ -327,7 +366,7 @@ public final class AntiXagPlugin extends JavaPlugin {
             blockListener = new BlockListener(this);
             getServer().getPluginManager().registerEvents(blockListener, this);
         }
-        scheduleCleanupTask();
+        scheduleBackgroundTasks();
     }
 
     private void saveResourceIfMissing(String path) {
@@ -341,44 +380,13 @@ public final class AntiXagPlugin extends JavaPlugin {
         }
     }
 
-    // ---- Bypass & Player cache helpers (thread-safe for async workers) ----
-
-    public void warmOnlineBypassCache() {
-        if (Bukkit.getServer() == null || !Bukkit.isPrimaryThread()) {
-            return;
-        }
-        for (Player player : Bukkit.getOnlinePlayers()) {
-            bypassCache.put(player.getUniqueId(), player.hasPermission("antixag.bypass"));
-        }
-    }
-
-    public void refreshBypassCache(Player player) {
-        if (player != null && Bukkit.isPrimaryThread()) {
-            bypassCache.put(player.getUniqueId(), player.hasPermission("antixag.bypass"));
-        }
-    }
-
-    public boolean isBypassedCached(Player player) {
-        if (player == null) {
-            return false;
-        }
-        Boolean cached = bypassCache.get(player.getUniqueId());
-        if (cached != null) {
-            return cached;
-        }
-        if (Bukkit.getServer() == null || Bukkit.isPrimaryThread()) {
-            boolean bypass = player.hasPermission("antixag.bypass");
-            bypassCache.put(player.getUniqueId(), bypass);
-            return bypass;
-        }
-        return false;
-    }
+    // ---- Cache & accessors ----
 
     public void clearPlayerCaches(UUID playerId) {
         if (playerId == null) {
             return;
         }
-        bypassCache.remove(playerId);
+        playerContexts.remove(playerId);
         if (blockChangeAdapter != null) {
             blockChangeAdapter.clearPlayer(playerId);
         }
@@ -393,6 +401,18 @@ public final class AntiXagPlugin extends JavaPlugin {
 
     public Messages messages() {
         return messages;
+    }
+
+    public PacketEventsLifecycle packetEvents() {
+        return packetEvents;
+    }
+
+    public PlayerContextCache playerContexts() {
+        return playerContexts;
+    }
+
+    public MsptThrottle msptThrottle() {
+        return msptThrottle;
     }
 
     public ChunkObfuscator obfuscator() {
@@ -415,8 +435,8 @@ public final class AntiXagPlugin extends JavaPlugin {
         return borderCache;
     }
 
-    public ProtocolManager protocolManager() {
-        return protocolManager;
+    public HiddenStorageTracker storageTracker() {
+        return storageTracker;
     }
 
     public AntiXagGui gui() {
@@ -435,8 +455,9 @@ public final class AntiXagPlugin extends JavaPlugin {
         return sessionSalt;
     }
 
-    public boolean isAsyncActive() {
-        return asyncActive;
+    public boolean isVniacPresent() {
+        Plugin p = Bukkit.getPluginManager().getPlugin("VNIAC");
+        return p != null && p.isEnabled();
     }
 
     // ---- Config mutation helpers for CLI & GUI ----
@@ -460,7 +481,22 @@ public final class AntiXagPlugin extends JavaPlugin {
     }
 
     public void setWorldEnabled(String worldName, boolean enabled) {
-        getConfig().set("worlds." + worldName + ".enabled", enabled);
+        String base = "worlds." + worldName;
+        getConfig().set(base + ".enabled", enabled);
+        if (!enabled) {
+            getConfig().set(base + ".mode", WorldSettings.EngineMode.OFF.name());
+        } else if ("OFF".equalsIgnoreCase(getConfig().getString(base + ".mode", ""))) {
+            getConfig().set(base + ".mode", WorldSettings.EngineMode.HIDE.name());
+        }
+        saveAndReloadConfig();
+    }
+
+    public void setEngineMode(String targetSection, WorldSettings.EngineMode mode) {
+        String base = "defaults".equalsIgnoreCase(targetSection)
+                ? "defaults"
+                : "worlds." + targetSection;
+        getConfig().set(base + ".mode", mode.name());
+        getConfig().set(base + ".enabled", mode != WorldSettings.EngineMode.OFF);
         saveAndReloadConfig();
     }
 
@@ -481,11 +517,7 @@ public final class AntiXagPlugin extends JavaPlugin {
     }
 
     public void setFakeOresEnabled(String targetSection, boolean enabled) {
-        String base = "defaults".equalsIgnoreCase(targetSection)
-                ? "defaults"
-                : "worlds." + targetSection;
-        getConfig().set(base + ".fake-ores.enabled", enabled);
-        saveAndReloadConfig();
+        setEngineMode(targetSection, enabled ? WorldSettings.EngineMode.DECOY : WorldSettings.EngineMode.HIDE);
     }
 
     public boolean addHiddenBlock(String targetSection, Material material) {
@@ -538,8 +570,10 @@ public final class AntiXagPlugin extends JavaPlugin {
         Camouflage.clearCaches();
         if (obfuscator != null) {
             obfuscator.clearCaches();
+            prewarmWorldLookupTables();
         }
-        scheduleCleanupTask();
+        playerContexts.warmOnlinePlayers();
+        scheduleBackgroundTasks();
     }
 
     // ---- O(1) Chunk-Indexed Player-placed block tracking ----
@@ -648,7 +682,7 @@ public final class AntiXagPlugin extends JavaPlugin {
         return refreshed;
     }
 
-    // ---- Diagnostics & counters ----
+    // ---- Diagnostics & telemetry ----
 
     public void debug(String message) {
         if (config.debug()) {
@@ -658,6 +692,7 @@ public final class AntiXagPlugin extends JavaPlugin {
 
     public void countChunk() {
         chunksProcessed.incrementAndGet();
+        chunksInCurrentWindow.incrementAndGet();
     }
 
     public void countChunkSkipped() {
@@ -692,12 +727,20 @@ public final class AntiXagPlugin extends JavaPlugin {
         return fakeOresPlaced.get();
     }
 
-    public double averageChunkMillis() {
+    public double chunksPerSecond() {
+        return recentChunksPerSecond;
+    }
+
+    public double averageChunkMicros() {
         long chunks = chunksProcessed.get();
         if (chunks <= 0) {
             return 0.0;
         }
-        return (totalObfuscationNanos.get() / (double) chunks) / 1_000_000.0;
+        return (totalObfuscationNanos.get() / (double) chunks) / 1_000.0;
+    }
+
+    public double averageChunkMillis() {
+        return averageChunkMicros() / 1_000.0;
     }
 
     public List<String> protectedWorlds() {
@@ -726,13 +769,5 @@ public final class AntiXagPlugin extends JavaPlugin {
             }
         }
         return null;
-    }
-
-    public String protocolLibVersion() {
-        Plugin plugin = Bukkit.getPluginManager().getPlugin("ProtocolLib");
-        if (plugin == null) {
-            return "not installed";
-        }
-        return plugin.getDescription().getVersion();
     }
 }

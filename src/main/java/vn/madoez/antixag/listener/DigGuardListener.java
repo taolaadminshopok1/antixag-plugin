@@ -19,18 +19,18 @@ package vn.madoez.antixag.listener;
 
 import vn.madoez.antixag.AntiXagPlugin;
 import vn.madoez.antixag.config.WorldSettings;
+import vn.madoez.antixag.protocol.PlayerContextCache;
 
-import com.comphenix.protocol.PacketType;
-import com.comphenix.protocol.events.ListenerPriority;
-import com.comphenix.protocol.events.PacketAdapter;
-import com.comphenix.protocol.events.PacketContainer;
-import com.comphenix.protocol.events.PacketEvent;
-import com.comphenix.protocol.wrappers.BlockPosition;
-import com.comphenix.protocol.wrappers.EnumWrappers;
+import com.github.retrooper.packetevents.event.PacketListenerAbstract;
+import com.github.retrooper.packetevents.event.PacketListenerPriority;
+import com.github.retrooper.packetevents.event.PacketReceiveEvent;
+import com.github.retrooper.packetevents.protocol.packettype.PacketType;
+import com.github.retrooper.packetevents.protocol.player.DiggingAction;
+import com.github.retrooper.packetevents.protocol.player.User;
+import com.github.retrooper.packetevents.util.Vector3i;
+import com.github.retrooper.packetevents.wrapper.play.client.WrapperPlayClientPlayerDigging;
 
 import org.bukkit.GameMode;
-import org.bukkit.Location;
-import org.bukkit.entity.Player;
 
 import java.util.Map;
 import java.util.UUID;
@@ -38,17 +38,11 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * Protects against Block-Break / Start-Abort Dig packet spam exploits
- * (Nuker, PacketMine, OreProbe) without interfering with legitimate fast
- * mining (Efficiency V + Haste II).
- *
- * <p>Legitimate fast miners complete block breaks ({@link #recordValidBreak}),
- * resetting probe debt. Hacked clients spamming {@code START_DESTROY_BLOCK} /
- * {@code ABORT_DESTROY_BLOCK} across buried blocks or outside survival reach
- * without completing breaks are rate-limited from triggering reveals or decoy
- * clearing.</p>
+ * PacketEvents 2.x {@code PLAYER_DIGGING} guard protecting against Nuker,
+ * PacketMine, and Start/Abort Dig-probe exploits on Netty I/O threads with
+ * ZERO Bukkit {@code World}/{@code Player} API calls.
  */
-public final class DigGuardListener extends PacketAdapter {
+public final class DigGuardListener extends PacketListenerAbstract {
 
     /** Conservative squared distance from eye position (~7.5 blocks includes sprint/latency). */
     private static final double MAX_VALID_REACH_SQUARED = 7.5 * 7.5;
@@ -59,56 +53,50 @@ public final class DigGuardListener extends PacketAdapter {
     private final Map<UUID, DigTracker> trackers = new ConcurrentHashMap<>();
 
     public DigGuardListener(AntiXagPlugin plugin) {
-        super(plugin, ListenerPriority.LOWEST, PacketType.Play.Client.BLOCK_DIG);
+        super(PacketListenerPriority.LOWEST);
         this.plugin = plugin;
     }
 
     @Override
-    public void onPacketReceiving(PacketEvent event) {
-        if (event.isCancelled()) {
+    public void onPacketReceive(PacketReceiveEvent event) {
+        if (event.isCancelled() || event.getPacketType() != PacketType.Play.Client.PLAYER_DIGGING) {
             return;
         }
-        Player player = event.getPlayer();
-        if (player == null) {
+        User user = event.getUser();
+        if (user == null || user.getUUID() == null) {
             return;
         }
-        if (plugin.isBypassedCached(player)) {
+        UUID playerId = user.getUUID();
+        PlayerContextCache.PlayerContext ctx = plugin.playerContexts().get(playerId);
+        if (ctx == null || ctx.isBypassed(plugin.config())) {
             return;
         }
-        GameMode mode = player.getGameMode();
-        if (mode == GameMode.CREATIVE || mode == GameMode.SPECTATOR) {
+        if (ctx.gameMode() == GameMode.CREATIVE || ctx.gameMode() == GameMode.SPECTATOR) {
             return;
         }
-        WorldSettings settings = plugin.config().settingsFor(player.getWorld());
+        WorldSettings settings = plugin.config().settingsForWorldName(ctx.worldName());
         if (settings == null || !settings.enabled()) {
             return;
         }
 
-        PacketContainer packet = event.getPacket();
-        EnumWrappers.PlayerDigType digType;
-        BlockPosition pos;
-        try {
-            digType = packet.getPlayerDigTypes().readSafely(0);
-            pos = packet.getBlockPositionModifier().readSafely(0);
-        } catch (RuntimeException exception) {
+        WrapperPlayClientPlayerDigging wrapper = new WrapperPlayClientPlayerDigging(event);
+        DiggingAction action = wrapper.getAction();
+        Vector3i pos = wrapper.getBlockPosition();
+        if (action == null || pos == null) {
             return;
         }
-        if (digType == null || pos == null) {
-            return;
-        }
-        if (digType != EnumWrappers.PlayerDigType.START_DESTROY_BLOCK
-                && digType != EnumWrappers.PlayerDigType.ABORT_DESTROY_BLOCK
-                && digType != EnumWrappers.PlayerDigType.STOP_DESTROY_BLOCK) {
+        if (action != DiggingAction.START_DIGGING
+                && action != DiggingAction.CANCELLED_DIGGING
+                && action != DiggingAction.FINISHED_DIGGING) {
             return;
         }
 
-        Location loc = player.getLocation();
-        double dx = (pos.getX() + 0.5) - loc.getX();
-        double dy = (pos.getY() + 0.5) - (loc.getY() + 1.62);
-        double dz = (pos.getZ() + 0.5) - loc.getZ();
+        double dx = (pos.getX() + 0.5) - ctx.x();
+        double dy = (pos.getY() + 0.5) - (ctx.y() + 1.62);
+        double dz = (pos.getZ() + 0.5) - ctx.z();
         double distSq = dx * dx + dy * dy + dz * dz;
 
-        DigTracker tracker = trackers.computeIfAbsent(player.getUniqueId(), id -> new DigTracker());
+        DigTracker tracker = trackers.computeIfAbsent(playerId, id -> new DigTracker());
         long now = System.currentTimeMillis();
 
         if (distSq > MAX_VALID_REACH_SQUARED) {
@@ -116,7 +104,7 @@ public final class DigGuardListener extends PacketAdapter {
             if (distSq > EXTREME_REACH_SQUARED) {
                 event.setCancelled(true);
                 if (plugin.config().debug()) {
-                    plugin.debug("Blocked extreme-reach dig packet from " + player.getName()
+                    plugin.debug("Blocked extreme-reach dig packet from " + ctx.name()
                             + " at " + pos.getX() + "/" + pos.getY() + "/" + pos.getZ());
                 }
             }
@@ -128,16 +116,15 @@ public final class DigGuardListener extends PacketAdapter {
         }
 
         int threshold = plugin.config().maxDigProbesPerSecond();
-        if (digType == EnumWrappers.PlayerDigType.START_DESTROY_BLOCK
-                || digType == EnumWrappers.PlayerDigType.ABORT_DESTROY_BLOCK) {
+        if (action == DiggingAction.START_DIGGING || action == DiggingAction.CANCELLED_DIGGING) {
             int score = tracker.recordProbe(now, pos.getX(), pos.getY(), pos.getZ());
             if (score > threshold) {
                 tracker.suppressUntil(now + 1500L);
-                if (score > threshold * 2 && digType == EnumWrappers.PlayerDigType.ABORT_DESTROY_BLOCK) {
+                if (score > threshold * 2 && action == DiggingAction.CANCELLED_DIGGING) {
                     event.setCancelled(true);
                 }
                 if (plugin.config().debug() && score == threshold + 1) {
-                    plugin.debug("Suppressed dig-probe reveals for " + player.getName()
+                    plugin.debug("Suppressed dig-probe reveals for " + ctx.name()
                             + " (probes/s=" + score + ")");
                 }
             }
@@ -145,8 +132,8 @@ public final class DigGuardListener extends PacketAdapter {
     }
 
     /**
-     * Records a legitimate completed block break, rewarding probe budget so
-     * Efficiency V + Haste II instant-mining never gets flagged.
+     * Records a legitimate completed block break, restoring probe budget so
+     * Efficiency V + Haste II instant-mining is never flagged.
      */
     public void recordValidBreak(UUID playerId) {
         if (playerId == null) {
@@ -158,10 +145,6 @@ public final class DigGuardListener extends PacketAdapter {
         }
     }
 
-    /**
-     * Returns {@code true} if the player recently triggered dig-spam or
-     * out-of-reach suppression.
-     */
     public boolean isRevealSuppressed(UUID playerId) {
         if (playerId == null) {
             return false;

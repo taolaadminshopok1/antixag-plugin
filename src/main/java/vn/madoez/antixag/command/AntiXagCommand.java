@@ -19,15 +19,10 @@ package vn.madoez.antixag.command;
 
 import vn.madoez.antixag.AntiXagPlugin;
 import vn.madoez.antixag.config.WorldSettings;
+import vn.madoez.antixag.engine.MsptThrottle;
 import vn.madoez.antixag.lang.Messages;
 
-import net.md_5.bungee.api.chat.ClickEvent;
-import net.md_5.bungee.api.chat.ComponentBuilder;
-import net.md_5.bungee.api.chat.HoverEvent;
-import net.md_5.bungee.api.chat.TextComponent;
-
 import org.bukkit.Bukkit;
-import org.bukkit.ChatColor;
 import org.bukkit.Material;
 import org.bukkit.World;
 import org.bukkit.command.Command;
@@ -44,14 +39,18 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * Handles the {@code /antixag} command and tab completion.
+ * Handles {@code /antixag} staff commands and tab completion:
+ * {@code status | doctor | stats | reload | mode <world> <hide|decoy|off>}
+ * plus {@code gui | worlds | ores | lang | refresh | debug | help}.
  */
 public final class AntiXagCommand implements CommandExecutor, TabCompleter {
 
     private static final List<String> SUBCOMMANDS = List.of(
-            "gui", "status", "mode", "reveal", "fakeores", "ores",
-            "toggle", "lang", "refresh", "debug", "worlds", "reload", "help"
+            "status", "doctor", "stats", "reload", "mode",
+            "gui", "worlds", "ores", "lang", "refresh", "debug", "help"
     );
+
+    private static final List<String> ENGINE_MODES = List.of("hide", "decoy", "off");
 
     private final AntiXagPlugin plugin;
     private final Messages messages;
@@ -75,22 +74,154 @@ public final class AntiXagCommand implements CommandExecutor, TabCompleter {
 
         String sub = args[0].toLowerCase(Locale.ROOT);
         switch (sub) {
-            case "gui", "menu" -> gui(sender);
-            case "reload" -> reload(sender);
             case "status" -> status(sender);
-            case "debug" -> debug(sender);
-            case "worlds" -> worlds(sender);
+            case "doctor" -> doctor(sender);
+            case "stats" -> stats(sender);
+            case "reload" -> reload(sender);
             case "mode" -> mode(sender, args);
-            case "reveal" -> reveal(sender, args);
-            case "fakeores" -> fakeOres(sender, args);
+            case "gui", "menu" -> gui(sender);
+            case "worlds" -> worlds(sender);
             case "ores" -> ores(sender, args);
-            case "toggle" -> toggle(sender, args);
             case "lang", "language" -> lang(sender, args);
             case "refresh" -> refresh(sender, args);
+            case "debug" -> debug(sender);
             case "help" -> help(sender);
             default -> messages.send(sender, "unknown-command");
         }
         return true;
+    }
+
+    private void status(CommandSender sender) {
+        MsptThrottle throttle = plugin.msptThrottle();
+        WorldSettings defaults = plugin.config().defaults();
+        messages.send(sender, "status-header");
+        messages.send(sender, "status-version", plugin.getPluginMeta().getVersion());
+        messages.send(sender, "status-server",
+                Bukkit.getMinecraftVersion() + " / Java " + System.getProperty("java.version"));
+        messages.send(sender, "status-packetevents", plugin.packetEvents().statusSummary());
+        messages.send(sender, "status-mode",
+                throttle.effectiveMode(defaults.engineMode()).name()
+                        + " (config=" + defaults.engineMode().name() + ")");
+        messages.send(sender, "status-mspt",
+                String.format(Locale.ROOT, "%.2f", throttle.lastMspt()),
+                String.format(Locale.ROOT, "%.1f", throttle.thresholdMs()),
+                throttle.statusLabel());
+        messages.send(sender, "status-throughput",
+                String.format(Locale.ROOT, "%.1f", plugin.chunksPerSecond()),
+                String.format(Locale.ROOT, "%.1f", plugin.averageChunkMicros()));
+        messages.send(sender, "status-worlds",
+                plugin.protectedWorlds().size() + "/" + Bukkit.getWorlds().size());
+        messages.send(sender, "status-totals",
+                plugin.chunksProcessed(), plugin.oresHidden(), plugin.fakeOresPlaced());
+
+        List<String> warnings = plugin.config().validationWarnings();
+        if (!warnings.isEmpty()) {
+            messages.send(sender, "status-warnings", warnings.size());
+        }
+    }
+
+    private void doctor(CommandSender sender) {
+        MsptThrottle throttle = plugin.msptThrottle();
+        boolean peReady = plugin.packetEvents().isReady();
+        int states = plugin.registry() == null ? 0 : plugin.registry().registrySize();
+        List<String> warnings = plugin.config().validationWarnings();
+
+        messages.send(sender, "doctor-header");
+        messages.send(sender, "doctor-check",
+                peReady ? "PASS" : "FAIL",
+                "PacketEvents",
+                plugin.packetEvents().statusSummary()
+                        + ", listeners=" + plugin.packetEvents().registeredCount());
+        messages.send(sender, "doctor-check",
+                states > 0 ? "PASS" : "FAIL",
+                "StateLookupTables",
+                states + " global states precomputed (Zero-GC, Netty-safe)");
+        messages.send(sender, "doctor-check",
+                "PASS",
+                "ServerRuntime",
+                "Paper " + Bukkit.getMinecraftVersion()
+                        + ", Java " + System.getProperty("java.version")
+                        + ", update-radius=" + plugin.config().updateRadius());
+        messages.send(sender, "doctor-check",
+                throttle.isThrottled() ? "WARN" : "PASS",
+                "MsptThrottle",
+                String.format(Locale.ROOT, "%s (last=%.2fms, threshold=%.1fms, recover=%.1fms)",
+                        throttle.statusLabel(), throttle.lastMspt(),
+                        throttle.thresholdMs(), throttle.recoverMs()));
+        messages.send(sender, "doctor-check",
+                "PASS",
+                "Coexistence",
+                "ProtocolLib=removed, VNIAC=" + (plugin.isVniacPresent() ? "detected" : "absent"));
+        messages.send(sender, "doctor-check",
+                warnings.isEmpty() ? "PASS" : "WARN",
+                "Configuration",
+                warnings.isEmpty()
+                        ? "0 warnings, " + plugin.protectedWorlds().size() + " active worlds"
+                        : warnings.size() + " warning(s) - inspect console log");
+
+        for (World world : Bukkit.getWorlds()) {
+            WorldSettings ws = plugin.config().settingsFor(world);
+            if (ws == null) {
+                messages.send(sender, "doctor-world", world.getName(), "EXCLUDED", "-", "-");
+            } else {
+                WorldSettings.EngineMode active = throttle.effectiveMode(ws.engineMode());
+                String ySpan = ws.minY() + ".." + ws.maxY();
+                String storage = ws.storageHidingEnabled()
+                        ? "ON (r=" + ws.storageRevealRadius() + ")"
+                        : "OFF";
+                messages.send(sender, "doctor-world", world.getName(), active.name(), ySpan, storage);
+            }
+        }
+    }
+
+    private void stats(CommandSender sender) {
+        MsptThrottle throttle = plugin.msptThrottle();
+        messages.send(sender, "stats-header");
+        messages.send(sender, "stats-rate",
+                String.format(Locale.ROOT, "%.2f", plugin.chunksPerSecond()),
+                String.format(Locale.ROOT, "%.1f", plugin.averageChunkMicros()));
+        messages.send(sender, "stats-chunks",
+                plugin.chunksProcessed(), plugin.chunksSkipped());
+        messages.send(sender, "stats-blocks",
+                plugin.oresHidden(), plugin.fakeOresPlaced(), plugin.storageTracker().totalTracked());
+        messages.send(sender, "stats-mspt",
+                String.format(Locale.ROOT, "%.2f", throttle.lastMspt()),
+                throttle.statusLabel(),
+                throttle.throttleTransitions());
+        messages.send(sender, "stats-packetevents",
+                plugin.packetEvents().statusSummary(),
+                plugin.playerContexts().size());
+    }
+
+    private void reload(CommandSender sender) {
+        long start = System.currentTimeMillis();
+        plugin.reloadEverything();
+        long elapsed = System.currentTimeMillis() - start;
+        messages.send(sender, "reloaded", elapsed);
+    }
+
+    /**
+     * Handles {@code /antixag mode <world|defaults> <hide|decoy|off>}.
+     */
+    private void mode(CommandSender sender, String[] args) {
+        if (args.length < 3) {
+            messages.send(sender, "mode-usage");
+            return;
+        }
+        String target = resolveTargetScope(args[1]);
+        if (target == null) {
+            messages.send(sender, "world-not-found", args[1]);
+            return;
+        }
+        WorldSettings.EngineMode parsed;
+        try {
+            parsed = WorldSettings.EngineMode.valueOf(args[2].trim().toUpperCase(Locale.ROOT));
+        } catch (IllegalArgumentException exception) {
+            messages.send(sender, "mode-invalid");
+            return;
+        }
+        plugin.setEngineMode(target, parsed);
+        messages.send(sender, "mode-updated", parsed.name(), target);
     }
 
     private void gui(CommandSender sender) {
@@ -102,138 +233,30 @@ public final class AntiXagCommand implements CommandExecutor, TabCompleter {
         messages.send(sender, "gui-opened");
     }
 
-    private void reload(CommandSender sender) {
-        long start = System.currentTimeMillis();
-        plugin.reloadEverything();
-        long elapsed = System.currentTimeMillis() - start;
-        messages.send(sender, "reloaded", elapsed);
-    }
-
-    private void status(CommandSender sender) {
-        WorldSettings defaults = plugin.config().defaults();
-        messages.send(sender, "status-header");
-        messages.send(sender, "status-version", plugin.getDescription().getVersion());
-        messages.send(sender, "status-server", Bukkit.getVersion());
-        messages.send(sender, "status-protocol", plugin.protocolLibVersion());
-        String pipeline = plugin.isAsyncActive()
-                ? "async/" + plugin.config().asyncChunkThreads() + "t"
-                : "inline";
-        messages.send(sender, "status-wire", plugin.wireFormat().describe() + " [" + pipeline + "]");
-        messages.send(sender, "status-language", messages.language());
-        messages.send(sender, "status-enabled", plugin.config().debug() ? "debug" : "normal");
-        messages.send(sender, "status-mode", defaults.hideMode().name());
-        messages.send(sender, "status-reveal", defaults.revealMode().name());
-        messages.send(sender, "status-fakeores", defaults.fakeOresEnabled() ? "ON" : "OFF");
-        messages.send(sender, "status-chunks", plugin.chunksProcessed());
-        messages.send(sender, "status-ores", plugin.oresHidden());
-        messages.send(sender, "status-perf",
-                String.format(Locale.ROOT, "%.3f", plugin.averageChunkMillis()),
-                plugin.chunksSkipped(),
-                plugin.fakeOresPlaced());
-        messages.send(sender, "status-worlds", plugin.protectedWorlds().size());
-        messages.send(sender, "status-hidden", defaults.hiddenBlocks().size());
-
-        List<String> warnings = plugin.config().validationWarnings();
-        if (!warnings.isEmpty()) {
-            messages.send(sender, "status-warnings", warnings.size());
-        }
-    }
-
-    private void debug(CommandSender sender) {
-        boolean enabled = !plugin.config().debug();
-        plugin.setDebug(enabled);
-        messages.send(sender, enabled ? "debug-enabled" : "debug-disabled");
-    }
-
     private void worlds(CommandSender sender) {
+        MsptThrottle throttle = plugin.msptThrottle();
         messages.send(sender, "world-list-header");
         for (World world : Bukkit.getWorlds()) {
             WorldSettings settings = plugin.config().settingsFor(world);
             if (settings == null) {
                 messages.send(sender, "world-list-entry-disabled-full",
-                        world.getName(), "excluded", "-", "-");
+                        world.getName(), "EXCLUDED", "-", "OFF");
                 continue;
             }
-            String mode = settings.hideMode().name();
-            String reveal = settings.revealMode().name();
-            String fake = settings.fakeOresEnabled() ? "ON" : "OFF";
+            String mode = throttle.effectiveMode(settings.engineMode()).name();
+            String yRange = settings.minY() + ".." + settings.maxY();
+            String storage = settings.storageHidingEnabled() ? "ON" : "OFF";
             messages.send(sender,
                     settings.enabled() ? "world-list-entry-full" : "world-list-entry-disabled-full",
-                    world.getName(), mode, reveal, fake);
+                    world.getName(), mode, yRange, storage);
         }
-    }
-
-    private void mode(CommandSender sender, String[] args) {
-        if (args.length < 2) {
-            messages.send(sender, "mode-invalid");
-            return;
-        }
-        WorldSettings.HideMode parsed;
-        try {
-            parsed = WorldSettings.HideMode.valueOf(args[1].trim().toUpperCase(Locale.ROOT));
-        } catch (IllegalArgumentException exception) {
-            messages.send(sender, "mode-invalid");
-            return;
-        }
-        String target = resolveTargetScope(args.length >= 3 ? args[2] : null);
-        if (target == null) {
-            messages.send(sender, "world-not-found", args[2]);
-            return;
-        }
-        plugin.setHideMode(target, parsed);
-        messages.send(sender, "mode-updated", parsed.name(), target);
-    }
-
-    private void reveal(CommandSender sender, String[] args) {
-        if (args.length < 2) {
-            messages.send(sender, "reveal-invalid");
-            return;
-        }
-        WorldSettings.RevealMode parsed;
-        try {
-            parsed = WorldSettings.RevealMode.valueOf(args[1].trim().toUpperCase(Locale.ROOT));
-        } catch (IllegalArgumentException exception) {
-            messages.send(sender, "reveal-invalid");
-            return;
-        }
-        String target = resolveTargetScope(args.length >= 3 ? args[2] : null);
-        if (target == null) {
-            messages.send(sender, "world-not-found", args[2]);
-            return;
-        }
-        plugin.setRevealMode(target, parsed);
-        messages.send(sender, "reveal-updated", parsed.name(), target);
-    }
-
-    private void fakeOres(CommandSender sender, String[] args) {
-        if (args.length < 2) {
-            messages.send(sender, "help-fakeores");
-            return;
-        }
-        String val = args[1].trim().toLowerCase(Locale.ROOT);
-        boolean enabled;
-        if ("on".equals(val) || "true".equals(val) || "enable".equals(val)) {
-            enabled = true;
-        } else if ("off".equals(val) || "false".equals(val) || "disable".equals(val)) {
-            enabled = false;
-        } else {
-            messages.send(sender, "help-fakeores");
-            return;
-        }
-        String target = resolveTargetScope(args.length >= 3 ? args[2] : null);
-        if (target == null) {
-            messages.send(sender, "world-not-found", args[2]);
-            return;
-        }
-        plugin.setFakeOresEnabled(target, enabled);
-        messages.send(sender, "fakeores-updated", enabled ? "ON" : "OFF", target);
     }
 
     private void ores(CommandSender sender, String[] args) {
         String action = args.length >= 2 ? args[1].toLowerCase(Locale.ROOT) : "list";
         switch (action) {
             case "list" -> {
-                String scope = resolveTargetScope(args.length >= 3 ? args[2] : null);
+                String scope = resolveTargetScope(args.length >= 3 ? args[2] : "defaults");
                 if (scope == null) {
                     messages.send(sender, "world-not-found", args[2]);
                     return;
@@ -260,7 +283,7 @@ public final class AntiXagCommand implements CommandExecutor, TabCompleter {
                     messages.send(sender, "ores-invalid", args[2]);
                     return;
                 }
-                String scope = resolveTargetScope(args.length >= 4 ? args[3] : null);
+                String scope = resolveTargetScope(args.length >= 4 ? args[3] : "defaults");
                 if (scope == null) {
                     messages.send(sender, "world-not-found", args[3]);
                     return;
@@ -277,30 +300,6 @@ public final class AntiXagCommand implements CommandExecutor, TabCompleter {
             }
             default -> messages.send(sender, "help-ores");
         }
-    }
-
-    private void toggle(CommandSender sender, String[] args) {
-        World world;
-        if (args.length >= 2) {
-            world = Bukkit.getWorld(args[1]);
-            if (world == null) {
-                messages.send(sender, "world-not-found", args[1]);
-                return;
-            }
-        } else if (sender instanceof Player player) {
-            world = player.getWorld();
-        } else {
-            messages.send(sender, "help-toggle");
-            return;
-        }
-        WorldSettings settings = plugin.config().settingsFor(world);
-        if (settings == null) {
-            messages.send(sender, "world-excluded", world.getName());
-            return;
-        }
-        boolean next = !settings.enabled();
-        plugin.setWorldEnabled(world.getName(), next);
-        messages.send(sender, next ? "world-toggled-on" : "world-toggled-off", world.getName());
     }
 
     private void lang(CommandSender sender, String[] args) {
@@ -343,39 +342,25 @@ public final class AntiXagCommand implements CommandExecutor, TabCompleter {
         messages.send(sender, "refresh-done", count, player.getWorld().getName());
     }
 
+    private void debug(CommandSender sender) {
+        boolean enabled = !plugin.config().debug();
+        plugin.setDebug(enabled);
+        messages.send(sender, enabled ? "debug-enabled" : "debug-disabled");
+    }
+
     private void help(CommandSender sender) {
         messages.send(sender, "help-header");
-        messages.send(sender, "help-gui");
         messages.send(sender, "help-status");
+        messages.send(sender, "help-doctor");
+        messages.send(sender, "help-stats");
         messages.send(sender, "help-mode");
-        messages.send(sender, "help-reveal");
-        messages.send(sender, "help-fakeores");
+        messages.send(sender, "help-reload");
+        messages.send(sender, "help-worlds");
         messages.send(sender, "help-ores");
-        messages.send(sender, "help-toggle");
+        messages.send(sender, "help-gui");
         messages.send(sender, "help-lang");
         messages.send(sender, "help-refresh");
         messages.send(sender, "help-debug");
-        messages.send(sender, "help-worlds");
-        messages.send(sender, "help-reload");
-        messages.send(sender, "help-help");
-        if (sender instanceof Player player) {
-            sendClickableGuiHint(player);
-        }
-    }
-
-    @SuppressWarnings("deprecation")
-    private void sendClickableGuiHint(Player player) {
-        try {
-            TextComponent prefix = new TextComponent(messages.prefix());
-            TextComponent button = new TextComponent(messages.get("gui-click-button"));
-            button.setClickEvent(new ClickEvent(ClickEvent.Action.RUN_COMMAND, "/antixag gui"));
-            button.setHoverEvent(new HoverEvent(HoverEvent.Action.SHOW_TEXT,
-                    new ComponentBuilder(messages.get("gui-open-hint")).create()));
-            prefix.addExtra(button);
-            player.spigot().sendMessage(prefix);
-        } catch (Throwable ignored) {
-            messages.send(player, "gui-open-hint");
-        }
     }
 
     private String resolveTargetScope(String raw) {
@@ -402,11 +387,8 @@ public final class AntiXagCommand implements CommandExecutor, TabCompleter {
         String sub = args[0].toLowerCase(Locale.ROOT);
         if (args.length == 2) {
             return switch (sub) {
-                case "mode" -> filterPrefix(List.of("GRADUALLY", "FULL_VEIN", "ALL"), args[1]);
-                case "reveal" -> filterPrefix(List.of("SINGLE", "VEIN"), args[1]);
-                case "fakeores" -> filterPrefix(List.of("on", "off"), args[1]);
+                case "mode" -> filterPrefix(worldScopes(), args[1]);
                 case "ores" -> filterPrefix(List.of("list", "add", "remove"), args[1]);
-                case "toggle" -> filterPrefix(plugin.allKnownWorlds(), args[1]);
                 case "lang", "language" -> filterPrefix(List.of("en", "vi"), args[1]);
                 case "refresh" -> {
                     List<String> opts = new ArrayList<>(List.of("2", "4", "6", "8"));
@@ -418,8 +400,8 @@ public final class AntiXagCommand implements CommandExecutor, TabCompleter {
         }
 
         if (args.length == 3) {
-            if ("mode".equals(sub) || "reveal".equals(sub) || "fakeores".equals(sub)) {
-                return filterPrefix(worldScopes(), args[2]);
+            if ("mode".equals(sub)) {
+                return filterPrefix(ENGINE_MODES, args[2]);
             }
             if ("ores".equals(sub)) {
                 String action = args[1].toLowerCase(Locale.ROOT);
@@ -459,8 +441,8 @@ public final class AntiXagCommand implements CommandExecutor, TabCompleter {
 
     private List<String> worldScopes() {
         List<String> scopes = new ArrayList<>();
-        scopes.add("defaults");
         scopes.addAll(plugin.allKnownWorlds());
+        scopes.add("defaults");
         return scopes;
     }
 
@@ -477,7 +459,7 @@ public final class AntiXagCommand implements CommandExecutor, TabCompleter {
 
     public static void registerPermissions(Plugin plugin) {
         register(plugin, "antixag.admin", "Allows managing the AntiXag plugin", PermissionDefault.OP);
-        register(plugin, "antixag.bypass", "Allows bypassing the AntiXag protection", PermissionDefault.FALSE);
+        register(plugin, "antixag.bypass", "Allows bypassing AntiXag obfuscation", PermissionDefault.FALSE);
     }
 
     private static void register(Plugin plugin, String name, String description, PermissionDefault def) {
@@ -485,9 +467,5 @@ public final class AntiXagCommand implements CommandExecutor, TabCompleter {
             return;
         }
         plugin.getServer().getPluginManager().addPermission(new Permission(name, description, def));
-    }
-
-    public static void sendRaw(Player player, String text) {
-        player.sendMessage(ChatColor.translateAlternateColorCodes('&', text));
     }
 }

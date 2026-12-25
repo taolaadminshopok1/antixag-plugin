@@ -27,7 +27,6 @@ import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
-import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.List;
@@ -37,16 +36,14 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * Loads and serves localized messages of the plugin.
- *
- * <p>Always merges built-in JAR defaults under disk files so upgrading the
- * plugin never exposes missing message keys.</p>
+ * Loads and serves localized {@code en}/{@code vi} messages with native
+ * {@code &#RRGGBB} hex color support and zero emojis.
  */
+@SuppressWarnings("deprecation")
 public final class Messages {
 
-    private static final String PREFIX = "&8[&cAntiXag&8] &r";
+    private static final String PREFIX = "&#64748B[&#EF4444AntiXag&#64748B] &r";
     private static final Pattern HEX_PATTERN = Pattern.compile("&#([A-Fa-f0-9]{6})");
-    private static final Method BUNGEE_HEX_METHOD = resolveBungeeHexMethod();
 
     private final Plugin plugin;
     private final Map<String, String> messages = new HashMap<>();
@@ -56,19 +53,8 @@ public final class Messages {
         this.plugin = plugin;
     }
 
-    private static Method resolveBungeeHexMethod() {
-        try {
-            Class<?> clazz = Class.forName("net.md_5.bungee.api.ChatColor");
-            return clazz.getMethod("of", String.class);
-        } catch (ReflectiveOperationException ignored) {
-            return null;
-        }
-    }
-
     /**
      * Reloads the messages of the given language.
-     *
-     * @param language the language code, for example {@code en} or {@code vi}
      */
     public void load(String language) {
         this.language = language == null || language.isBlank()
@@ -77,7 +63,6 @@ public final class Messages {
         messages.clear();
         installDefaults();
 
-        // Layer bundled English -> bundled target language -> user disk target language.
         mergeConfiguration(loadResource("messages/en.yml"));
         if (!"en".equals(this.language)) {
             mergeConfiguration(loadResource("messages/" + this.language + ".yml"));
@@ -97,6 +82,9 @@ public final class Messages {
     }
 
     private FileConfiguration loadDiskFile(String path) {
+        if (plugin == null) {
+            return null;
+        }
         File file = new File(plugin.getDataFolder(), path);
         if (!file.exists()) {
             return null;
@@ -110,6 +98,9 @@ public final class Messages {
     }
 
     private FileConfiguration loadResource(String path) {
+        if (plugin == null) {
+            return null;
+        }
         try (InputStream stream = plugin.getResource(path)) {
             if (stream == null) {
                 return null;
@@ -126,68 +117,73 @@ public final class Messages {
 
     private void installDefaults() {
         messages.put("prefix", PREFIX);
-        messages.put("no-permission", "&cYou do not have permission to use this command.");
-        messages.put("player-only", "&cThis command can only be used by a player.");
-        messages.put("unknown-command", "&cUnknown subcommand. Use &f/antixag help&c.");
-        messages.put("reloaded", "&aConfiguration reloaded in &f{0}ms&a.");
-        messages.put("status-header", "&8&m---------------------&r &cAntiXag &8&m-----------------");
-        messages.put("status-version", "&fVersion: &a{0}");
-        messages.put("status-server", "&fServer: &a{0}");
-        messages.put("status-protocol", "&fProtocolLib: &a{0}");
-        messages.put("status-wire", "&fWire format: &a{0}");
-        messages.put("status-language", "&fLanguage: &a{0}");
-        messages.put("status-worlds", "&fProtected worlds: &a{0}");
-        messages.put("status-hidden", "&fHidden blocks: &a{0}");
-        messages.put("status-chunks", "&fChunks processed: &a{0}");
-        messages.put("status-ores", "&fOres hidden: &a{0}");
-        messages.put("status-enabled", "&fDebug mode: &a{0}");
-        messages.put("status-mode", "&fHide mode: &a{0}");
-        messages.put("status-reveal", "&fReveal mode: &a{0}");
-        messages.put("status-fakeores", "&fFake ores (Mode 2): &a{0}");
-        messages.put("status-perf", "&fAvg chunk time: &a{0}ms &7(fast-skipped: {1}, decoys: {2})");
-        messages.put("status-warnings", "&eConfig warnings: &f{0}");
-        messages.put("debug-enabled", "&aDebug mode has been enabled.");
-        messages.put("debug-disabled", "&eDebug mode has been disabled.");
-        messages.put("world-list-header", "&8&m---------------------&r &cAntiXag worlds &8&m-----------------");
-        messages.put("world-list-entry", "&f{0} &7- &aenabled &7({1})");
-        messages.put("world-list-entry-disabled", "&f{0} &7- &cdisabled &7({1})");
-        messages.put("world-list-entry-full", "&f{0} &7- &aenabled &7(hide={1}, reveal={2}, fake={3})");
-        messages.put("world-list-entry-disabled-full", "&f{0} &7- &cdisabled &7(hide={1}, reveal={2}, fake={3})");
-        messages.put("world-not-found", "&cWorld &f{0} &cwas not found.");
-        messages.put("world-excluded", "&eWorld &f{0} &eis listed under excluded-worlds.");
-        messages.put("world-toggled-on", "&aEnabled AntiXag protection for &f{0}&a.");
-        messages.put("world-toggled-off", "&eDisabled AntiXag protection for &f{0}&e.");
-        messages.put("mode-updated", "&aSet hide-mode to &f{0} &afor &f{1}&a.");
-        messages.put("mode-invalid", "&cInvalid hide-mode. Use: &fGRADUALLY, FULL_VEIN, ALL&c.");
-        messages.put("reveal-updated", "&aSet reveal-mode to &f{0} &afor &f{1}&a.");
-        messages.put("reveal-invalid", "&cInvalid reveal-mode. Use: &fSINGLE, VEIN&c.");
-        messages.put("fakeores-updated", "&aFake ores (Mode 2) &f{0} &afor &f{1}&a.");
-        messages.put("language-updated", "&aSwitched plugin language to &f{0}&a.");
-        messages.put("language-invalid", "&cUnsupported language. Available: &fen, vi&c.");
-        messages.put("ores-list", "&fHidden blocks ({0}): &a{1}");
-        messages.put("ores-added", "&aAdded &f{0} &ato hidden-blocks ({1}).");
-        messages.put("ores-already-present", "&e{0} &eis already in hidden-blocks ({1}).");
-        messages.put("ores-removed", "&aRemoved &f{0} &afrom hidden-blocks ({1}).");
-        messages.put("ores-not-present", "&e{0} &eis not in hidden-blocks ({1}).");
-        messages.put("ores-invalid", "&cUnknown or non-block material: &f{0}&c.");
-        messages.put("refresh-done", "&aRefreshed &f{0} &achunk(s) in &f{1}&a.");
-        messages.put("gui-opened", "&aOpened AntiXag management GUI.");
-        messages.put("gui-open-hint", "&7Tip: Use &f/antixag gui &7to open the visual settings menu.");
-        messages.put("gui-click-button", "&a&l[Open AntiXag Menu]");
-        messages.put("help-header", "&8&m---------------------&r &cAntiXag help &8&m-----------------");
-        messages.put("help-gui", "&f/antixag gui &7- opens the visual settings menu");
-        messages.put("help-status", "&f/antixag status &7- shows plugin status & diagnostics");
-        messages.put("help-mode", "&f/antixag mode <mode> [world] &7- sets hide mode");
-        messages.put("help-reveal", "&f/antixag reveal <mode> [world] &7- sets reveal mode");
-        messages.put("help-fakeores", "&f/antixag fakeores <on|off> [world] &7- toggles fake ores");
-        messages.put("help-ores", "&f/antixag ores <list|add|remove> [block] [world] &7- edits hidden blocks");
-        messages.put("help-toggle", "&f/antixag toggle [world] &7- enables/disables a world");
-        messages.put("help-lang", "&f/antixag lang <en|vi> &7- switches language");
-        messages.put("help-refresh", "&f/antixag refresh [radius|world] &7- refreshes nearby chunks");
-        messages.put("help-debug", "&f/antixag debug &7- toggles debug logging");
-        messages.put("help-worlds", "&f/antixag worlds &7- lists worlds & their modes");
-        messages.put("help-reload", "&f/antixag reload &7- reloads config and messages");
-        messages.put("help-help", "&f/antixag help &7- shows this help");
+        messages.put("no-permission", "&#F87171You do not have permission to use this command.");
+        messages.put("player-only", "&#F87171This command can only be used by a player.");
+        messages.put("unknown-command", "&#F87171Unknown subcommand. Use &#E2E8F0/antixag help&#F87171.");
+        messages.put("reloaded", "&#4ADE80Configuration reloaded in &#F8FAFC{0}ms&#4ADE80.");
+
+        messages.put("status-header", "&#64748B---------------- &#EF4444AntiXag Status &#64748B----------------");
+        messages.put("status-version", "&#CBD5E1Version: &#4ADE80{0}");
+        messages.put("status-server", "&#CBD5E1Runtime: &#38BDF8{0}");
+        messages.put("status-packetevents", "&#CBD5E1PacketEvents: &#4ADE80{0}");
+        messages.put("status-mode", "&#CBD5E1Default mode: &#38BDF8{0}");
+        messages.put("status-mspt", "&#CBD5E1MSPT throttle: &#FACC15{0}ms &#64748B/ {1}ms [&#38BDF8{2}&#64748B]");
+        messages.put("status-throughput", "&#CBD5E1Throughput: &#4ADE80{0} chunks/s &#64748B| &#CBD5E1Avg: &#4ADE80{1}us");
+        messages.put("status-worlds", "&#CBD5E1Active worlds: &#4ADE80{0}");
+        messages.put("status-totals", "&#CBD5E1Totals: &#4ADE80{0} chunks &#64748B| &#4ADE80{1} hidden &#64748B| &#4ADE80{2} decoys");
+        messages.put("status-warnings", "&#FACC15Config warnings: &#F8FAFC{0}");
+
+        messages.put("doctor-header", "&#64748B---------------- &#EF4444AntiXag Doctor &#64748B----------------");
+        messages.put("doctor-check", "&#64748B[&#38BDF8{0}&#64748B] &#F8FAFC{1}: &#CBD5E1{2}");
+        messages.put("doctor-world", "&#64748B  - &#F8FAFC{0}: &#4ADE80mode={1} &#64748B| &#CBD5E1y={2} &#64748B| &#CBD5E1storage={3}");
+
+        messages.put("stats-header", "&#64748B---------------- &#EF4444AntiXag Stats &#64748B----------------");
+        messages.put("stats-rate", "&#CBD5E1Rate: &#4ADE80{0} chunks/s &#64748B| &#CBD5E1Avg obfuscation: &#4ADE80{1}us");
+        messages.put("stats-chunks", "&#CBD5E1Chunks processed: &#4ADE80{0} &#64748B(fast-skipped: {1})");
+        messages.put("stats-blocks", "&#CBD5E1Ores hidden: &#4ADE80{0} &#64748B| &#CBD5E1Decoys: &#4ADE80{1} &#64748B| &#CBD5E1Tracked storage: &#38BDF8{2}");
+        messages.put("stats-mspt", "&#CBD5E1MSPT: &#FACC15{0}ms &#64748B| &#CBD5E1Throttle: &#38BDF8{1} &#64748B(transitions: {2})");
+        messages.put("stats-packetevents", "&#CBD5E1PacketEvents: &#4ADE80{0} &#64748B| &#CBD5E1Cached players: &#38BDF8{1}");
+
+        messages.put("debug-enabled", "&#4ADE80Debug logging enabled.");
+        messages.put("debug-disabled", "&#FACC15Debug logging disabled.");
+
+        messages.put("world-list-header", "&#64748B---------------- &#EF4444AntiXag Worlds &#64748B----------------");
+        messages.put("world-list-entry-full", "&#F8FAFC{0} &#64748B- &#4ADE80ACTIVE &#64748B(mode={1}, y={2}, storage={3})");
+        messages.put("world-list-entry-disabled-full", "&#F8FAFC{0} &#64748B- &#F87171OFF &#64748B(mode={1}, y={2}, storage={3})");
+        messages.put("world-not-found", "&#F87171World &#F8FAFC{0} &#F87171was not found.");
+        messages.put("world-excluded", "&#FACC15World &#F8FAFC{0} &#FACC15is listed under excluded-worlds.");
+        messages.put("world-toggled-on", "&#4ADE80Enabled AntiXag protection for &#F8FAFC{0}&#4ADE80.");
+        messages.put("world-toggled-off", "&#FACC15Disabled AntiXag protection for &#F8FAFC{0}&#FACC15.");
+
+        messages.put("mode-usage", "&#FACC15Usage: &#F8FAFC/antixag mode <world|defaults> <hide|decoy|off>");
+        messages.put("mode-updated", "&#4ADE80Set engine mode to &#F8FAFC{0} &#4ADE80for &#F8FAFC{1}&#4ADE80.");
+        messages.put("mode-invalid", "&#F87171Invalid mode. Use: &#F8FAFChide, decoy, off&#F87171.");
+
+        messages.put("language-updated", "&#4ADE80Switched language to &#F8FAFC{0}&#4ADE80.");
+        messages.put("language-invalid", "&#F87171Unsupported language. Available: &#F8FAFCen, vi&#F87171.");
+
+        messages.put("ores-list", "&#CBD5E1Hidden blocks ({0}): &#4ADE80{1}");
+        messages.put("ores-added", "&#4ADE80Added &#F8FAFC{0} &#4ADE80to hidden-blocks ({1}).");
+        messages.put("ores-already-present", "&#FACC15{0} is already in hidden-blocks ({1}).");
+        messages.put("ores-removed", "&#4ADE80Removed &#F8FAFC{0} &#4ADE80from hidden-blocks ({1}).");
+        messages.put("ores-not-present", "&#FACC15{0} is not in hidden-blocks ({1}).");
+        messages.put("ores-invalid", "&#F87171Unknown or non-block material: &#F8FAFC{0}&#F87171.");
+
+        messages.put("refresh-done", "&#4ADE80Refreshed &#F8FAFC{0} &#4ADE80chunk(s) in &#F8FAFC{1}&#4ADE80.");
+        messages.put("gui-opened", "&#4ADE80Opened AntiXag management GUI.");
+
+        messages.put("help-header", "&#64748B---------------- &#EF4444AntiXag Help &#64748B----------------");
+        messages.put("help-status", "&#F8FAFC/antixag status &#64748B- shows runtime, PacketEvents, and MSPT status");
+        messages.put("help-doctor", "&#F8FAFC/antixag doctor &#64748B- runs diagnostics and per-world health checks");
+        messages.put("help-stats", "&#F8FAFC/antixag stats &#64748B- shows chunks/sec, avg microseconds, and counters");
+        messages.put("help-mode", "&#F8FAFC/antixag mode <world> <hide|decoy|off> &#64748B- sets world engine mode");
+        messages.put("help-reload", "&#F8FAFC/antixag reload &#64748B- reloads config, lookup tables, and messages");
+        messages.put("help-worlds", "&#F8FAFC/antixag worlds &#64748B- lists worlds and active modes");
+        messages.put("help-ores", "&#F8FAFC/antixag ores <list|add|remove> [block] [world] &#64748B- edits hidden blocks");
+        messages.put("help-gui", "&#F8FAFC/antixag gui &#64748B- opens the in-game management GUI");
+        messages.put("help-lang", "&#F8FAFC/antixag lang <en|vi> &#64748B- switches language");
+        messages.put("help-refresh", "&#F8FAFC/antixag refresh [radius|world] &#64748B- refreshes loaded chunks");
+        messages.put("help-debug", "&#F8FAFC/antixag debug &#64748B- toggles debug logging");
     }
 
     public String raw(String key) {
@@ -210,25 +206,26 @@ public final class Messages {
     }
 
     /**
-     * Translates legacy {@code &} color codes and {@code &#RRGGBB} hex codes.
+     * Translates {@code &#RRGGBB} hex codes and legacy {@code &} color codes
+     * using standard section-sign hex format ({@code §x§R§R§G§G§B§B}) so it
+     * works seamlessly on Paper 1.21.x without Bungee reflection.
      */
     public static String colorize(String message) {
         if (message == null) {
             return "";
         }
         String translated = message;
-        if (BUNGEE_HEX_METHOD != null && message.contains("&#")) {
+        if (message.contains("&#")) {
             Matcher matcher = HEX_PATTERN.matcher(message);
-            StringBuilder out = new StringBuilder();
+            StringBuilder out = new StringBuilder(message.length() + 16);
             while (matcher.find()) {
-                String replacement = matcher.group(0);
-                try {
-                    Object color = BUNGEE_HEX_METHOD.invoke(null, "#" + matcher.group(1));
-                    replacement = color.toString();
-                } catch (ReflectiveOperationException | RuntimeException ignored) {
-                    // keep literal fallback
+                String hex = matcher.group(1);
+                StringBuilder replacement = new StringBuilder(14);
+                replacement.append(ChatColor.COLOR_CHAR).append('x');
+                for (int i = 0; i < 6; i++) {
+                    replacement.append(ChatColor.COLOR_CHAR).append(hex.charAt(i));
                 }
-                matcher.appendReplacement(out, Matcher.quoteReplacement(replacement));
+                matcher.appendReplacement(out, Matcher.quoteReplacement(replacement.toString()));
             }
             matcher.appendTail(out);
             translated = out.toString();

@@ -1,17 +1,17 @@
 name: ${project.name}
 version: ${project.version}
 main: vn.madoez.antixag.AntiXagPlugin
-api-version: '1.20'
+api-version: '1.21'
 authors: [Madoez Vn, BakiCode, Alexander Vn]
 website: ${project.url}
 description: ${project.description}
-softdepend: [ProtocolLib]
-load: STARTUP
+depend: [packetevents]
+softdepend: [VNIAC]
 
 commands:
   antixag:
     description: Main command of AntiXag.
-    usage: /antixag <gui|status|mode|reveal|fakeores|ores|toggle|lang|refresh|debug|worlds|reload|help>
+    usage: /antixag <status|doctor|stats|reload|mode|gui|worlds|ores|lang|refresh|debug|help>
     aliases: [antixray, axag]
     permission: antixag.admin
 
@@ -20,5 +20,5 @@ permissions:
     description: Allows managing the AntiXag plugin.
     default: op
   antixag.bypass:
-    description: Allows bypassing the AntiXag protection.
+    description: Allows bypassing AntiXag obfuscation.
     default: false

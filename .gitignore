@@ -1,12 +1,29 @@
+# Maven & build outputs
 target/
 tools/
 *.class
 *.jar
 !.mvn/wrapper/maven-wrapper.jar
+dependency-reduced-pom.xml
+
+# Runtime data, logs, and ML/model artifacts
+*.db
+*.db*
+*.csv
+models/*.json
+
+# IDEs
 .idea/
 *.iml
 .vscode/
 .settings/
 .classpath
 .project
-dependency-reduced-pom.xml
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+Desktop.ini
+*~
+*.swp
+*.swo

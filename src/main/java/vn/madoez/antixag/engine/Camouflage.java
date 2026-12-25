@@ -56,10 +56,51 @@ public final class Camouflage {
             Material.END_STONE
     );
 
+    /**
+     * Natural 6-face-connected ore cluster shapes (1..4 blocks) matching
+     * {@link VeinGrouper} adjacency so DECOY fake ores mimic authentic vanilla
+     * ore veins rather than uniform noise.
+     */
+    public static final int[][][] VEIN_CLUSTER_SHAPES = {
+            // 1-block pocket
+            {{0, 0, 0}},
+            // 2-block horizontal / vertical pairs
+            {{0, 0, 0}, {1, 0, 0}},
+            {{0, 0, 0}, {0, 0, 1}},
+            {{0, 0, 0}, {0, 1, 0}},
+            // 3-block L-bends (connected on 6 faces)
+            {{0, 0, 0}, {1, 0, 0}, {1, 0, 1}},
+            {{0, 0, 0}, {0, 1, 0}, {1, 1, 0}},
+            {{0, 0, 0}, {0, 0, 1}, {0, 1, 1}},
+            // 4-block compact natural pockets
+            {{0, 0, 0}, {1, 0, 0}, {0, 0, 1}, {1, 0, 1}},
+            {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {1, 1, 0}},
+            {{0, 0, 0}, {0, 0, 1}, {0, 1, 0}, {0, 1, 1}}
+    };
+
     private static final Map<Material, int[]> ORE_Y_RANGE = buildOreYRanges();
     private static final Map<WorldSettings, FakeOreLookup> FAKE_CACHE = new ConcurrentHashMap<>();
 
     private Camouflage() {
+    }
+
+    /**
+     * Deterministically picks a natural 6-face-connected vein cluster shape
+     * bounded by {@code maxClusterSize}.
+     */
+    public static int[][] decoyClusterShape(long hash, int maxClusterSize) {
+        int maxIdx;
+        if (maxClusterSize <= 1) {
+            maxIdx = 1;
+        } else if (maxClusterSize == 2) {
+            maxIdx = 4;
+        } else if (maxClusterSize == 3) {
+            maxIdx = 7;
+        } else {
+            maxIdx = VEIN_CLUSTER_SHAPES.length;
+        }
+        int idx = (int) Long.remainderUnsigned(hash, maxIdx);
+        return VEIN_CLUSTER_SHAPES[idx];
     }
 
     private static Map<Material, int[]> buildOreYRanges() {
@@ -234,7 +275,8 @@ public final class Camouflage {
                 || (hostMaterial == null && y < 0);
         List<Material> result = new ArrayList<>();
         for (Material mat : settings.hiddenBlocks()) {
-            if (!mat.isBlock() || mat.isAir()) {
+            if (!vn.madoez.antixag.protocol.BlockStateRegistry.isBlockMaterial(mat)
+                    || vn.madoez.antixag.protocol.BlockStateRegistry.isAirMaterial(mat)) {
                 continue;
             }
             if (isCompatibleFakeOre(mat, environment, preferDeepslate, y)) {

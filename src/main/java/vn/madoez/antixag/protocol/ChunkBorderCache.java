@@ -24,8 +24,8 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Thread-safe, bounded cache of chunk boundary transparency bitmasks so async
- * chunk obfuscation on Netty or ProtocolLib worker threads never touches
+ * Thread-safe, bounded cache of chunk boundary transparency bitmasks so
+ * chunk obfuscation on Netty I/O threads never touches
  * non-thread-safe Bukkit {@code World#getBlockAt} APIs while still accurately
  * detecting exposed caves across chunk borders.
  *

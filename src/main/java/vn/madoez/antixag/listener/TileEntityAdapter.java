@@ -19,63 +19,63 @@ package vn.madoez.antixag.listener;
 
 import vn.madoez.antixag.AntiXagPlugin;
 import vn.madoez.antixag.config.WorldSettings;
+import vn.madoez.antixag.protocol.PlayerContextCache;
 
-import com.comphenix.protocol.PacketType;
-import com.comphenix.protocol.events.ListenerPriority;
-import com.comphenix.protocol.events.PacketAdapter;
-import com.comphenix.protocol.events.PacketContainer;
-import com.comphenix.protocol.events.PacketEvent;
-import com.comphenix.protocol.wrappers.BlockPosition;
+import com.github.retrooper.packetevents.event.PacketListenerAbstract;
+import com.github.retrooper.packetevents.event.PacketListenerPriority;
+import com.github.retrooper.packetevents.event.PacketSendEvent;
+import com.github.retrooper.packetevents.protocol.packettype.PacketType;
+import com.github.retrooper.packetevents.protocol.player.User;
+import com.github.retrooper.packetevents.util.Vector3i;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerBlockAction;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerBlockEntityData;
 
-import org.bukkit.Bukkit;
-import org.bukkit.GameMode;
-import org.bukkit.Material;
-import org.bukkit.World;
-import org.bukkit.entity.Player;
+import java.util.UUID;
 
 /**
- * Intercepts outgoing {@code TILE_ENTITY_DATA} and {@code BLOCK_ACTION}
- * packets so hidden block entities (chests, barrels, spawners, shulkers,
- * furnaces) cannot leak ESP metadata outside chunk packets.
+ * PacketEvents 2.x listener cancelling outgoing {@code BLOCK_ENTITY_DATA} and
+ * {@code BLOCK_ACTION} packets for concealed storage/base-ESP blocks on Netty
+ * I/O threads with ZERO Bukkit {@code World}/{@code Block} calls.
  */
-public final class TileEntityAdapter extends PacketAdapter {
+public final class TileEntityAdapter extends PacketListenerAbstract {
 
     private final AntiXagPlugin plugin;
 
     public TileEntityAdapter(AntiXagPlugin plugin) {
-        super(plugin, ListenerPriority.LOW,
-                PacketType.Play.Server.TILE_ENTITY_DATA,
-                PacketType.Play.Server.BLOCK_ACTION);
+        super(PacketListenerPriority.LOW);
         this.plugin = plugin;
     }
 
     @Override
-    public void onPacketSending(PacketEvent event) {
+    public void onPacketSend(PacketSendEvent event) {
         if (event.isCancelled()) {
             return;
         }
-        Player player = event.getPlayer();
-        if (player == null) {
+        var type = event.getPacketType();
+        if (type != PacketType.Play.Server.BLOCK_ENTITY_DATA
+                && type != PacketType.Play.Server.BLOCK_ACTION) {
             return;
         }
-        if (plugin.isBypassedCached(player)) {
+        User user = event.getUser();
+        if (user == null || user.getUUID() == null) {
             return;
         }
-        World world = player.getWorld();
-        WorldSettings settings = plugin.config().settingsFor(world);
-        if (settings == null || !settings.enabled() || settings.hiddenBlocks().isEmpty()) {
-            return;
-        }
-        if (plugin.config().hideOnlyInSurvival() && player.getGameMode() != GameMode.SURVIVAL) {
+        UUID playerId = user.getUUID();
+        PlayerContextCache.PlayerContext ctx = plugin.playerContexts().get(playerId);
+        if (ctx == null || ctx.isBypassed(plugin.config())) {
             return;
         }
 
-        PacketContainer packet = event.getPacket();
-        BlockPosition pos;
-        try {
-            pos = packet.getBlockPositionModifier().readSafely(0);
-        } catch (RuntimeException exception) {
+        WorldSettings settings = plugin.config().settingsForWorldName(ctx.worldName());
+        if (settings == null || !settings.enabled() || !settings.storageHidingEnabled()) {
             return;
+        }
+
+        Vector3i pos;
+        if (type == PacketType.Play.Server.BLOCK_ENTITY_DATA) {
+            pos = new WrapperPlayServerBlockEntityData(event).getPosition();
+        } else {
+            pos = new WrapperPlayServerBlockAction(event).getBlockPosition();
         }
         if (pos == null) {
             return;
@@ -84,29 +84,15 @@ public final class TileEntityAdapter extends PacketAdapter {
         int x = pos.getX();
         int y = pos.getY();
         int z = pos.getZ();
-        if (y < settings.minY() || y > settings.maxY()) {
-            return;
-        }
-        if (!Bukkit.isPrimaryThread()) {
-            return;
-        }
-        if (!world.isChunkLoaded(x >> 4, z >> 4)) {
-            return;
-        }
+        UUID worldId = ctx.worldId();
 
-        Material type = world.getBlockAt(x, y, z).getType();
-        if (!settings.hiddenBlocks().contains(type)) {
+        if (!plugin.storageTracker().isTrackedHidden(worldId, x, y, z)) {
             return;
         }
-        if (plugin.revealer() != null
-                && plugin.revealer().isRevealed(player.getUniqueId(), world.getUID(), x, y, z)) {
+        if (plugin.revealer() != null && plugin.revealer().isRevealed(playerId, worldId, x, y, z)) {
             return;
         }
-        if (!settings.hidePlacedBlocks() && plugin.isPlayerPlaced(world.getUID(), x, y, z)) {
-            return;
-        }
-        if (settings.hideMode() == WorldSettings.HideMode.GRADUALLY
-                && !BlockChangeAdapter.isBuriedInWorld(world, x, y, z)) {
+        if (!settings.hidePlacedBlocks() && plugin.isPlayerPlaced(worldId, x, y, z)) {
             return;
         }
 

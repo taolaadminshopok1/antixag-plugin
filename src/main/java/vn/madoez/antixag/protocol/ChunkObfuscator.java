@@ -23,15 +23,26 @@ import vn.madoez.antixag.engine.Camouflage;
 import vn.madoez.antixag.engine.VeinGrouper;
 import vn.madoez.antixag.util.BlockPos;
 
+import com.github.retrooper.packetevents.protocol.world.chunk.BaseChunk;
+import com.github.retrooper.packetevents.protocol.world.chunk.Column;
+import com.github.retrooper.packetevents.protocol.world.chunk.TileEntity;
+import com.github.retrooper.packetevents.protocol.world.chunk.impl.v_1_18.Chunk_v1_18;
+import com.github.retrooper.packetevents.protocol.world.chunk.palette.DataPalette;
+import com.github.retrooper.packetevents.protocol.world.chunk.palette.GlobalPalette;
+import com.github.retrooper.packetevents.protocol.world.chunk.palette.Palette;
+import com.github.retrooper.packetevents.protocol.world.chunk.palette.SingletonPalette;
+
 import org.bukkit.Bukkit;
 import org.bukkit.Material;
 import org.bukkit.World;
 
 import java.util.AbstractSet;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
@@ -39,19 +50,27 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Rewrites outgoing chunk section buffers with Zero-GC hot-path loops so
- * hidden ores (across all block state variants) are replaced by deterministic
- * camouflage rocks and buried host rocks optionally receive depth-matched
- * decoy ores (Engine Mode 2).
+ * Dual-mode, Zero-GC chunk obfuscation engine for Paper/Purpur 1.21.x / 1.21.11.
+ *
+ * <p>Supports both direct PacketEvents {@link Column} / {@link Chunk_v1_18} /
+ * {@link DataPalette} in-place mutation (Zero-GC Netty production path) and
+ * raw wire {@code byte[]} section rewriting (for wire-format verification and
+ * tests). Uses precomputed immutable {@link WorldLookupTable} primitive arrays
+ * ({@code boolean[] isHiddenTarget}, {@code boolean[] isOccludingSolid},
+ * {@code int[] replacementStateId}) so Netty hot loops execute strictly in O(1)
+ * without allocating objects or calling Bukkit {@code World}/{@code Block} APIs.</p>
  */
 public final class ChunkObfuscator {
 
-    /** The six face neighbours of a block. */
+    /** The six axis-aligned face neighbors of a block. */
     private static final int[][] OFFSETS = {
             {1, 0, 0}, {-1, 0, 0},
             {0, 1, 0}, {0, -1, 0},
             {0, 0, 1}, {0, 0, -1}
     };
+
+    private static final long DECOY_SEED_SALT = 0x9E3779B97F4A7C15L;
+    private static final long DECOY_SHAPE_SALT = 0xD1B54A32D192ED03L;
 
     private static final ThreadLocal<Scratch> SCRATCH = ThreadLocal.withInitial(Scratch::new);
 
@@ -59,7 +78,7 @@ public final class ChunkObfuscator {
     private final Random random;
     private final long sessionSalt;
     private final ServerVersion.ChunkWireFormat defaultWireFormat;
-    private final Map<WorldSettings, long[]> hiddenMaskCache = new ConcurrentHashMap<>();
+    private final Map<TableKey, WorldLookupTable> lookupCache = new ConcurrentHashMap<>();
 
     public ChunkObfuscator(BlockStateRegistry registry, Random random) {
         this(registry, random, random != null ? random.nextLong() : System.nanoTime(),
@@ -74,17 +93,80 @@ public final class ChunkObfuscator {
         this.random = random;
         this.sessionSalt = sessionSalt;
         this.defaultWireFormat = defaultWireFormat == null
-                ? ServerVersion.ChunkWireFormat.V1_20_2
+                ? ServerVersion.ChunkWireFormat.V1_21_5
                 : defaultWireFormat;
     }
 
-    /** Clears internal state-mask caches cleanly on plugin reload. */
+    /** Clears precomputed lookup table caches cleanly on plugin reload. */
     public void clearCaches() {
-        hiddenMaskCache.clear();
+        lookupCache.clear();
     }
 
     /**
-     * The result of a chunk rewrite.
+     * Returns (and caches) the immutable precomputed {@link WorldLookupTable}
+     * for the given settings and dimension environment.
+     */
+    public WorldLookupTable lookupTable(WorldSettings settings, World.Environment environment) {
+        World.Environment env = environment == null ? World.Environment.NORMAL : environment;
+        return lookupCache.computeIfAbsent(
+                new TableKey(settings, env),
+                k -> WorldLookupTable.build(registry, k.settings(), k.environment()));
+    }
+
+    private record TableKey(WorldSettings settings, World.Environment environment) {
+    }
+
+    /**
+     * Result of a PacketEvents {@link Column} obfuscation pass.
+     */
+    public static final class ColumnResult {
+
+        private final boolean modified;
+        private final int hiddenCount;
+        private final int storageHiddenCount;
+        private final int fakeCount;
+        private final TileEntity[] filteredTileEntities;
+
+        ColumnResult(boolean modified,
+                     int hiddenCount,
+                     int storageHiddenCount,
+                     int fakeCount,
+                     TileEntity[] filteredTileEntities) {
+            this.modified = modified;
+            this.hiddenCount = hiddenCount;
+            this.storageHiddenCount = storageHiddenCount;
+            this.fakeCount = fakeCount;
+            this.filteredTileEntities = filteredTileEntities;
+        }
+
+        static ColumnResult untouched() {
+            return new ColumnResult(false, 0, 0, 0, null);
+        }
+
+        public boolean modified() {
+            return modified;
+        }
+
+        public int hiddenCount() {
+            return hiddenCount;
+        }
+
+        public int storageHiddenCount() {
+            return storageHiddenCount;
+        }
+
+        public int fakeCount() {
+            return fakeCount;
+        }
+
+        /** Non-null only when one or more concealed TileEntities were stripped. */
+        public TileEntity[] filteredTileEntities() {
+            return filteredTileEntities;
+        }
+    }
+
+    /**
+     * Result of a raw wire {@code byte[]} chunk rewrite.
      */
     public static final class Result {
 
@@ -134,10 +216,6 @@ public final class ChunkObfuscator {
             return fakeCount;
         }
 
-        /**
-         * O(1) Zero-GC check used by block-entity filtering to determine whether
-         * the given world coordinate was concealed in this chunk.
-         */
         public boolean isConcealedAt(int x, int y, int z) {
             if (concealedBitset == null || hiddenCount <= 0) {
                 return false;
@@ -157,10 +235,6 @@ public final class ChunkObfuscator {
             return word < concealedBitset.length && (concealedBitset[word] & (1L << (bitIdx & 63))) != 0L;
         }
 
-        /**
-         * Returns a read-only view of all concealed positions (allocates only
-         * when iterated or queried directly).
-         */
         public Set<BlockPos> hiddenPositions() {
             if (hiddenCount <= 0 || concealedPackedIndices == null) {
                 return Collections.emptySet();
@@ -205,9 +279,683 @@ public final class ChunkObfuscator {
         }
     }
 
+    // =========================================================================
+    //  PacketEvents Column / Chunk_v1_18 Zero-GC Production Path (Netty-Safe)
+    // =========================================================================
+
     /**
-     * Rewrites the given chunk section buffer for a Bukkit world.
+     * Rewrites a PacketEvents {@link Column} in place using precomputed
+     * {@link WorldLookupTable} primitive arrays. Strictly Netty-safe: never
+     * invokes Bukkit {@code World} or {@code Block} APIs.
      */
+    public ColumnResult obfuscateColumn(Column column,
+                                        UUID worldId,
+                                        int minY,
+                                        int maxY,
+                                        World.Environment environment,
+                                        WorldSettings settings,
+                                        WorldSettings.EngineMode effectiveMode,
+                                        ChunkBorderCache borderCache,
+                                        HiddenStorageTracker storageTracker,
+                                        double playerX,
+                                        double playerY,
+                                        double playerZ,
+                                        boolean hasPlayerPos,
+                                        Set<BlockPos> playerPlacedExclusions) {
+        if (column == null || settings == null || !settings.enabled()
+                || effectiveMode == null || effectiveMode == WorldSettings.EngineMode.OFF) {
+            return ColumnResult.untouched();
+        }
+        BaseChunk[] rawChunks = column.getChunks();
+        if (rawChunks == null || rawChunks.length == 0) {
+            return ColumnResult.untouched();
+        }
+
+        World.Environment env = environment == null ? World.Environment.NORMAL : environment;
+        WorldLookupTable table = lookupTable(settings, env);
+        boolean checkDecoys = effectiveMode == WorldSettings.EngineMode.DECOY;
+        if (!table.hasAnyTargets() && !checkDecoys) {
+            return ColumnResult.untouched();
+        }
+
+        int sectionCount = rawChunks.length;
+        int chunkX = column.getX();
+        int chunkZ = column.getZ();
+
+        Scratch scratch = SCRATCH.get();
+        scratch.prepareColumnSections(sectionCount);
+
+        boolean anyPotentialWork = false;
+        for (int s = 0; s < sectionCount; s++) {
+            BaseChunk base = rawChunks[s];
+            Chunk_v1_18 sec = (base instanceof Chunk_v1_18 c) ? c : null;
+            DataPalette dp = sec != null ? sec.getChunkData() : null;
+            int baseY = minY + (s << 4);
+            boolean inOreY = baseY + 15 >= settings.minY() && baseY <= settings.maxY();
+            boolean inDecoyY = checkDecoys
+                    && baseY + 15 >= settings.decoyMinY() && baseY <= settings.decoyMaxY();
+            boolean checkStorage = table.hasAnyStorageTargets();
+
+            boolean hasOre = false;
+            boolean hasStorage = false;
+            boolean hasHost = false;
+
+            if (sec != null && !sec.isEmpty() && dp != null && dp.palette != null) {
+                Palette pal = dp.palette;
+                if (pal instanceof SingletonPalette) {
+                    int singleId = pal.idToState(0);
+                    hasOre = inOreY && table.isOreTarget(singleId);
+                    hasStorage = checkStorage && table.isStorageTarget(singleId);
+                    hasHost = inDecoyY && table.isHostRock(singleId);
+                } else if (pal instanceof GlobalPalette) {
+                    hasOre = inOreY && table.hasAnyTargets();
+                    hasStorage = checkStorage;
+                    hasHost = inDecoyY;
+                } else {
+                    int palSize = pal.size();
+                    for (int p = 0; p < palSize; p++) {
+                        int sid = pal.idToState(p);
+                        if (!hasOre && inOreY && table.isOreTarget(sid)) {
+                            hasOre = true;
+                        }
+                        if (!hasStorage && checkStorage && table.isStorageTarget(sid)) {
+                            hasStorage = true;
+                        }
+                        if (!hasHost && inDecoyY && table.isHostRock(sid)) {
+                            hasHost = true;
+                        }
+                        if ((hasOre || !inOreY) && (hasStorage || !checkStorage) && (hasHost || !inDecoyY)) {
+                            break;
+                        }
+                    }
+                }
+            }
+            if (hasOre || hasStorage || hasHost) {
+                anyPotentialWork = true;
+            }
+            scratch.colSections[s] = sec;
+            scratch.colPalettes[s] = dp;
+            scratch.colHasOre[s] = hasOre;
+            scratch.colHasStorage[s] = hasStorage;
+            scratch.colHasHost[s] = hasHost;
+        }
+
+        // Always snapshot border occlusion walls before mutation (for neighboring chunks).
+        if (borderCache != null && worldId != null) {
+            recordColumnBorders(borderCache, worldId, chunkX, chunkZ, minY, scratch, sectionCount, table);
+        }
+
+        if (!anyPotentialWork) {
+            if (storageTracker != null && worldId != null && settings.storageHidingEnabled()) {
+                storageTracker.evictChunk(worldId, chunkX, chunkZ);
+            }
+            return ColumnResult.untouched();
+        }
+
+        ChunkBorderCache.ChunkEdges westEdge = null;
+        ChunkBorderCache.ChunkEdges eastEdge = null;
+        ChunkBorderCache.ChunkEdges northEdge = null;
+        ChunkBorderCache.ChunkEdges southEdge = null;
+        if (borderCache != null && worldId != null) {
+            westEdge = borderCache.get(worldId, chunkX - 1, chunkZ);
+            eastEdge = borderCache.get(worldId, chunkX + 1, chunkZ);
+            northEdge = borderCache.get(worldId, chunkX, chunkZ - 1);
+            southEdge = borderCache.get(worldId, chunkX, chunkZ + 1);
+        }
+
+        ColumnContext ctx = scratch.colContext;
+        ctx.init(scratch.colSections, scratch.colPalettes, scratch.colHasOre, scratch.colHasStorage,
+                scratch.colHasHost, sectionCount, chunkX, chunkZ, minY, maxY,
+                table, settings, westEdge, eastEdge, northEdge, southEdge,
+                playerX, playerY, playerZ, hasPlayerPos, playerPlacedExclusions);
+
+        int hiddenOres = concealColumnOres(ctx);
+        int hiddenStorage = table.hasAnyStorageTargets() ? concealColumnStorage(ctx) : 0;
+        int totalHidden = hiddenOres + hiddenStorage;
+        int fakeCount = checkDecoys ? injectColumnDecoyVeins(ctx) : 0;
+
+        if (storageTracker != null && worldId != null && settings.storageHidingEnabled()) {
+            storageTracker.replaceChunk(worldId, chunkX, chunkZ,
+                    ctx.concealedStoragePacked, ctx.concealedStorageCount);
+        }
+
+        if (totalHidden == 0 && fakeCount == 0) {
+            return ColumnResult.untouched();
+        }
+
+        TileEntity[] filteredTiles = filterColumnTileEntities(column, ctx, totalHidden);
+        return new ColumnResult(true, totalHidden, hiddenStorage, fakeCount, filteredTiles);
+    }
+
+    private void recordColumnBorders(ChunkBorderCache cache,
+                                     UUID worldId,
+                                     int chunkX,
+                                     int chunkZ,
+                                     int minY,
+                                     Scratch scratch,
+                                     int sectionCount,
+                                     WorldLookupTable table) {
+        ChunkBorderCache.ChunkEdges edges = new ChunkBorderCache.ChunkEdges(minY, sectionCount);
+        for (int s = 0; s < sectionCount; s++) {
+            Chunk_v1_18 sec = scratch.colSections[s];
+            DataPalette dp = scratch.colPalettes[s];
+            if (sec == null || sec.isEmpty() || dp == null || dp.palette == null) {
+                markEntireSectionWallTransparent(edges, s);
+                continue;
+            }
+            if (dp.palette instanceof SingletonPalette) {
+                int singleId = dp.palette.idToState(0);
+                if (!table.isOccludingSolid(singleId)) {
+                    markEntireSectionWallTransparent(edges, s);
+                }
+                continue;
+            }
+            for (int ly = 0; ly < 16; ly++) {
+                for (int c = 0; c < 16; c++) {
+                    if (!table.isOccludingSolid(dp.get(0, ly, c))) {
+                        edges.markWestTransparent(s, ly, c);
+                    }
+                    if (!table.isOccludingSolid(dp.get(15, ly, c))) {
+                        edges.markEastTransparent(s, ly, c);
+                    }
+                    if (!table.isOccludingSolid(dp.get(c, ly, 0))) {
+                        edges.markNorthTransparent(s, ly, c);
+                    }
+                    if (!table.isOccludingSolid(dp.get(c, ly, 15))) {
+                        edges.markSouthTransparent(s, ly, c);
+                    }
+                }
+            }
+        }
+        cache.put(worldId, chunkX, chunkZ, edges);
+    }
+
+    private static void markEntireSectionWallTransparent(ChunkBorderCache.ChunkEdges edges, int sectionIdx) {
+        for (int ly = 0; ly < 16; ly++) {
+            for (int c = 0; c < 16; c++) {
+                edges.markWestTransparent(sectionIdx, ly, c);
+                edges.markEastTransparent(sectionIdx, ly, c);
+                edges.markNorthTransparent(sectionIdx, ly, c);
+                edges.markSouthTransparent(sectionIdx, ly, c);
+            }
+        }
+    }
+
+    private int concealColumnOres(ColumnContext ctx) {
+        WorldLookupTable table = ctx.table;
+        WorldSettings settings = ctx.settings;
+        boolean checkExclusions = ctx.playerPlacedExclusions != null
+                && !ctx.playerPlacedExclusions.isEmpty()
+                && !settings.hidePlacedBlocks();
+
+        int oreCount = 0;
+        for (int s = 0; s < ctx.sectionCount; s++) {
+            if (!ctx.hasOre[s]) {
+                continue;
+            }
+            DataPalette dp = ctx.palettes[s];
+            if (dp == null) {
+                continue;
+            }
+            int baseY = ctx.minY + (s << 4);
+            for (int ly = 0; ly < 16; ly++) {
+                int wy = baseY + ly;
+                if (wy < settings.minY() || wy > settings.maxY()) {
+                    continue;
+                }
+                for (int lz = 0; lz < 16; lz++) {
+                    for (int lx = 0; lx < 16; lx++) {
+                        int id = dp.get(lx, ly, lz);
+                        if (!table.isOreTarget(id)) {
+                            continue;
+                        }
+                        if (checkExclusions
+                                && ctx.playerPlacedExclusions.contains(
+                                new BlockPos(ctx.originX + lx, wy, ctx.originZ + lz))) {
+                            continue;
+                        }
+                        int packed = packSectionIndex(s, lx, ly, lz);
+                        ctx.addOre(packed);
+                        ctx.markIsOre(packed);
+                        oreCount++;
+                    }
+                }
+            }
+        }
+
+        if (oreCount == 0) {
+            return 0;
+        }
+
+        int hidden = 0;
+        WorldSettings.HideMode hideMode = settings.hideMode();
+        if (hideMode == WorldSettings.HideMode.ALL) {
+            for (int k = 0; k < ctx.oreCount; k++) {
+                if (concealColumnPacked(ctx, ctx.orePositions[k], false)) {
+                    hidden++;
+                }
+            }
+            return hidden;
+        }
+
+        for (int k = 0; k < ctx.oreCount; k++) {
+            int startPacked = ctx.orePositions[k];
+            if (ctx.isVisited(startPacked)) {
+                continue;
+            }
+            Material targetMat = registry.materialOf(columnStateAtPacked(ctx, startPacked));
+            if (targetMat == null) {
+                ctx.markVisited(startPacked);
+                continue;
+            }
+
+            int veinLen = collectColumnVeinPrimitive(ctx, startPacked, targetMat);
+            if (hideMode == WorldSettings.HideMode.FULL_VEIN) {
+                boolean veinOccluded = false;
+                for (int v = 0; v < veinLen; v++) {
+                    if (isColumnOccluded(ctx, ctx.veinBuf[v], false)) {
+                        veinOccluded = true;
+                        break;
+                    }
+                }
+                if (veinOccluded) {
+                    for (int v = 0; v < veinLen; v++) {
+                        if (concealColumnPacked(ctx, ctx.veinBuf[v], false)) {
+                            hidden++;
+                        }
+                    }
+                }
+            } else {
+                // GRADUALLY / strict Mode 1: hide only strictly 6-face occluded blocks.
+                for (int v = 0; v < veinLen; v++) {
+                    int member = ctx.veinBuf[v];
+                    if (isColumnOccluded(ctx, member, false)) {
+                        if (concealColumnPacked(ctx, member, false)) {
+                            hidden++;
+                        }
+                    }
+                }
+            }
+        }
+        return hidden;
+    }
+
+    private int concealColumnStorage(ColumnContext ctx) {
+        WorldLookupTable table = ctx.table;
+        WorldSettings settings = ctx.settings;
+        double radius = settings.storageRevealRadius();
+        double radiusSq = radius * radius;
+        boolean checkExclusions = ctx.playerPlacedExclusions != null
+                && !ctx.playerPlacedExclusions.isEmpty()
+                && !settings.hidePlacedBlocks();
+
+        int hiddenStorage = 0;
+        for (int s = 0; s < ctx.sectionCount; s++) {
+            if (!ctx.hasStorage[s]) {
+                continue;
+            }
+            DataPalette dp = ctx.palettes[s];
+            if (dp == null) {
+                continue;
+            }
+            int baseY = ctx.minY + (s << 4);
+            for (int ly = 0; ly < 16; ly++) {
+                int wy = baseY + ly;
+                for (int lz = 0; lz < 16; lz++) {
+                    int wz = ctx.originZ + lz;
+                    for (int lx = 0; lx < 16; lx++) {
+                        int id = dp.get(lx, ly, lz);
+                        if (!table.isStorageTarget(id)) {
+                            continue;
+                        }
+                        int packed = packSectionIndex(s, lx, ly, lz);
+                        if (ctx.isConcealedBit(packed)) {
+                            continue;
+                        }
+                        int wx = ctx.originX + lx;
+                        if (checkExclusions && ctx.playerPlacedExclusions.contains(new BlockPos(wx, wy, wz))) {
+                            continue;
+                        }
+
+                        boolean occluded = isColumnOccluded(ctx, packed, false);
+                        boolean beyondRadius = false;
+                        if (!occluded && ctx.hasPlayerPos) {
+                            double dx = (wx + 0.5) - ctx.playerX;
+                            double dy = (wy + 0.5) - ctx.playerY;
+                            double dz = (wz + 0.5) - ctx.playerZ;
+                            beyondRadius = (dx * dx + dy * dy + dz * dz) > radiusSq;
+                        }
+                        if (occluded || beyondRadius) {
+                            if (concealColumnPacked(ctx, packed, true)) {
+                                hiddenStorage++;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return hiddenStorage;
+    }
+
+    private int collectColumnVeinPrimitive(ColumnContext ctx, int startPacked, Material targetMat) {
+        int qHead = 0;
+        int qTail = 0;
+        int veinLen = 0;
+
+        ctx.markVisited(startPacked);
+        ctx.bfsQueue[qTail++] = startPacked;
+
+        while (qHead < qTail && veinLen < VeinGrouper.DEFAULT_MAX_VEIN_SIZE) {
+            int current = ctx.bfsQueue[qHead++];
+            ctx.veinBuf[veinLen++] = current;
+            if (veinLen >= VeinGrouper.DEFAULT_MAX_VEIN_SIZE) {
+                break;
+            }
+            int s = current >>> 12;
+            int idx = current & 0xFFF;
+            int lx = idx & 15;
+            int ly = (idx >> 8) & 15;
+            int lz = (idx >> 4) & 15;
+
+            for (int[] offset : OFFSETS) {
+                int nlx = lx + offset[0];
+                int nly = ly + offset[1];
+                int nlz = lz + offset[2];
+                int ns = s;
+                if (nly < 0) {
+                    ns--;
+                    nly += 16;
+                } else if (nly >= 16) {
+                    ns++;
+                    nly -= 16;
+                }
+                if (nlx < 0 || nlx > 15 || nlz < 0 || nlz > 15 || ns < 0 || ns >= ctx.sectionCount) {
+                    continue;
+                }
+                int nPacked = packSectionIndex(ns, nlx, nly, nlz);
+                if (ctx.isVisited(nPacked) || !ctx.isOreBit(nPacked)) {
+                    continue;
+                }
+                if (registry.materialOf(columnStateAtPacked(ctx, nPacked)) != targetMat) {
+                    continue;
+                }
+                ctx.markVisited(nPacked);
+                if (qTail < ctx.bfsQueue.length) {
+                    ctx.bfsQueue[qTail++] = nPacked;
+                }
+            }
+        }
+        return veinLen;
+    }
+
+    private int columnStateAtPacked(ColumnContext ctx, int packed) {
+        int s = packed >>> 12;
+        if (s < 0 || s >= ctx.sectionCount) {
+            return 0;
+        }
+        DataPalette dp = ctx.palettes[s];
+        if (dp == null) {
+            return 0;
+        }
+        int idx = packed & 0xFFF;
+        return dp.get(idx & 15, (idx >> 8) & 15, (idx >> 4) & 15);
+    }
+
+    /**
+     * Strictly checks whether all 6 face neighbors of {@code packed} are opaque
+     * occluding solid blocks without ever going out of bounds at chunk or
+     * section edges.
+     */
+    private boolean isColumnOccluded(ColumnContext ctx, int packed, boolean forFakeOre) {
+        int s = packed >>> 12;
+        int idx = packed & 0xFFF;
+        int lx = idx & 15;
+        int ly = (idx >> 8) & 15;
+        int lz = (idx >> 4) & 15;
+        WorldLookupTable table = ctx.table;
+
+        for (int[] offset : OFFSETS) {
+            int nlx = lx + offset[0];
+            int nly = ly + offset[1];
+            int nlz = lz + offset[2];
+            int ns = s;
+            if (nly < 0) {
+                ns--;
+                nly += 16;
+            } else if (nly >= 16) {
+                ns++;
+                nly -= 16;
+            }
+            int wy = ctx.minY + (ns << 4) + nly;
+            if (wy < ctx.minY || (ctx.maxY > ctx.minY && wy >= ctx.maxY)) {
+                // World floor (bedrock/void) or build ceiling never exposes ores.
+                continue;
+            }
+            if (nlx >= 0 && nlx <= 15 && nlz >= 0 && nlz <= 15 && ns >= 0 && ns < ctx.sectionCount) {
+                DataPalette dp = ctx.palettes[ns];
+                if (dp == null) {
+                    return false;
+                }
+                if (!table.isOccludingSolid(dp.get(nlx, nly, nlz))) {
+                    return false;
+                }
+                continue;
+            }
+
+            if (isColumnExternalTransparent(ctx, nlx, wy, nlz, forFakeOre)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private boolean isColumnExternalTransparent(ColumnContext ctx,
+                                                int nlx,
+                                                int wy,
+                                                int nlz,
+                                                boolean forFakeOre) {
+        ChunkBorderCache.ChunkEdges edge = null;
+        int edgeLx = nlx;
+        int edgeLz = nlz;
+        if (nlx < 0) {
+            edge = ctx.westEdge;
+            edgeLx = 15;
+        } else if (nlx > 15) {
+            edge = ctx.eastEdge;
+            edgeLx = 0;
+        } else if (nlz < 0) {
+            edge = ctx.northEdge;
+            edgeLz = 15;
+        } else if (nlz > 15) {
+            edge = ctx.southEdge;
+            edgeLz = 0;
+        }
+        if (edge != null) {
+            return edge.isTransparentAtLocal(edgeLx, wy, edgeLz);
+        }
+        // Unverified neighbor off-main-thread: protect real ores conservatively,
+        // never expose fake decoy ores on unverified chunk borders!
+        return forFakeOre;
+    }
+
+    private boolean concealColumnPacked(ColumnContext ctx, int packed, boolean isStorage) {
+        int s = packed >>> 12;
+        if (s < 0 || s >= ctx.sectionCount) {
+            return false;
+        }
+        DataPalette dp = ctx.palettes[s];
+        if (dp == null) {
+            return false;
+        }
+        int idx = packed & 0xFFF;
+        int lx = idx & 15;
+        int ly = (idx >> 8) & 15;
+        int lz = (idx >> 4) & 15;
+        int oldId = dp.get(lx, ly, lz);
+        int wx = ctx.originX + lx;
+        int wy = ctx.minY + (s << 4) + ly;
+        int wz = ctx.originZ + lz;
+
+        int replId = ctx.table.replacementFor(oldId, wx, wy, wz, sessionSalt);
+        if (replId < 0 || replId == oldId) {
+            return false;
+        }
+        dp.set(lx, ly, lz, replId);
+        ctx.markConcealed(packed);
+        if (isStorage) {
+            ctx.recordConcealedStorage(wx, wy, wz);
+        }
+        return true;
+    }
+
+    /**
+     * Injects deterministic hash-seeded, natural vein-shaped fake decoy ore
+     * clusters into strictly 6-face occluded underground host rock blocks
+     * within {@code [decoyMinY, decoyMaxY]}.
+     *
+     * <p>Never overwrites real ores, never corrupts skylight/blocklight, and
+     * strictly guards chunk/section bounds at {@code x/z = 0, 15} and section
+     * boundaries.</p>
+     */
+    private int injectColumnDecoyVeins(ColumnContext ctx) {
+        WorldSettings settings = ctx.settings;
+        WorldLookupTable table = ctx.table;
+        int decoyMinY = settings.decoyMinY();
+        int decoyMaxY = settings.decoyMaxY();
+        int maxClusterSize = settings.maxDecoyClusterSize();
+        // Scale seed rate down proportionally to mean vein cluster size so effective density stays balanced.
+        double clusterScale = maxClusterSize <= 1 ? 1.0 : (maxClusterSize == 2 ? 1.6 : (maxClusterSize == 3 ? 2.1 : 2.5));
+        int seedThreshold = Math.max(1, (int) Math.round((settings.fakeOreDensity() / clusterScale) * 65536.0));
+
+        int fakeCount = 0;
+        for (int s = 0; s < ctx.sectionCount; s++) {
+            if (!ctx.hasHost[s]) {
+                continue;
+            }
+            DataPalette dp = ctx.palettes[s];
+            if (dp == null) {
+                continue;
+            }
+            int baseY = ctx.minY + (s << 4);
+            for (int ly = 0; ly < 16; ly++) {
+                int wy = baseY + ly;
+                if (wy < decoyMinY || wy > decoyMaxY) {
+                    continue;
+                }
+                for (int lz = 0; lz < 16; lz++) {
+                    int wz = ctx.originZ + lz;
+                    for (int lx = 0; lx < 16; lx++) {
+                        int packed = packSectionIndex(s, lx, ly, lz);
+                        if (ctx.isOreBit(packed) || ctx.isConcealedBit(packed) || ctx.isDecoyBit(packed)) {
+                            continue;
+                        }
+                        int hostId = dp.get(lx, ly, lz);
+                        if (!table.isHostRock(hostId)) {
+                            continue;
+                        }
+                        int wx = ctx.originX + lx;
+                        long hash = Camouflage.mix64(wx, wy, wz, sessionSalt ^ DECOY_SEED_SALT);
+                        if ((int) (hash & 0xFFFF) >= seedThreshold) {
+                            continue;
+                        }
+                        int fakeId = table.decoyStateIdFor(hostId, wy, hash >>> 16);
+                        if (fakeId < 0 || fakeId == hostId) {
+                            continue;
+                        }
+                        if (!isColumnOccluded(ctx, packed, true)) {
+                            continue;
+                        }
+
+                        long shapeHash = Camouflage.mix64(wx, wy, wz, sessionSalt ^ DECOY_SHAPE_SALT);
+                        int[][] offsets = Camouflage.decoyClusterShape(shapeHash, maxClusterSize);
+                        for (int[] off : offsets) {
+                            int tlx = lx + off[0];
+                            int tly = ly + off[1];
+                            int tlz = lz + off[2];
+                            int ts = s;
+                            if (tly < 0) {
+                                ts--;
+                                tly += 16;
+                            } else if (tly >= 16) {
+                                ts++;
+                                tly -= 16;
+                            }
+                            if (tlx < 0 || tlx > 15 || tlz < 0 || tlz > 15 || ts < 0 || ts >= ctx.sectionCount) {
+                                continue;
+                            }
+                            int twy = ctx.minY + (ts << 4) + tly;
+                            if (twy < decoyMinY || twy > decoyMaxY) {
+                                continue;
+                            }
+                            DataPalette targetDp = ctx.palettes[ts];
+                            if (targetDp == null) {
+                                continue;
+                            }
+                            int targetPacked = packSectionIndex(ts, tlx, tly, tlz);
+                            if (ctx.isOreBit(targetPacked) || ctx.isConcealedBit(targetPacked)
+                                    || ctx.isDecoyBit(targetPacked)) {
+                                continue;
+                            }
+                            int curId = targetDp.get(tlx, tly, tlz);
+                            if (!table.isHostRock(curId) || curId == fakeId) {
+                                continue;
+                            }
+                            if (!isColumnOccluded(ctx, targetPacked, true)) {
+                                continue;
+                            }
+                            targetDp.set(tlx, tly, tlz, fakeId);
+                            ctx.markDecoy(targetPacked);
+                            fakeCount++;
+                        }
+                    }
+                }
+            }
+        }
+        return fakeCount;
+    }
+
+    private TileEntity[] filterColumnTileEntities(Column column, ColumnContext ctx, int totalHidden) {
+        if (totalHidden <= 0) {
+            return null;
+        }
+        TileEntity[] tiles = column.getTileEntities();
+        if (tiles == null || tiles.length == 0) {
+            return null;
+        }
+        List<TileEntity> kept = null;
+        for (int i = 0; i < tiles.length; i++) {
+            TileEntity te = tiles[i];
+            if (te == null) {
+                continue;
+            }
+            int packedByte = te.getPackedByte() & 0xFF;
+            int localX = (packedByte >>> 4) & 0xF;
+            int localZ = packedByte & 0xF;
+            int wy = te.getYShort();
+            if (ctx.isConcealedAtLocal(localX, wy, localZ)) {
+                if (kept == null) {
+                    kept = new ArrayList<>(tiles.length - 1);
+                    for (int prev = 0; prev < i; prev++) {
+                        if (tiles[prev] != null) {
+                            kept.add(tiles[prev]);
+                        }
+                    }
+                }
+            } else if (kept != null) {
+                kept.add(te);
+            }
+        }
+        return kept == null ? null : kept.toArray(new TileEntity[0]);
+    }
+
+    private static int packSectionIndex(int s, int lx, int ly, int lz) {
+        return (s << 12) | (ly << 8) | (lz << 4) | lx;
+    }
+
+    // =========================================================================
+    //  Raw Wire byte[] Chunk Buffer Path (1.20.2 / 1.21.5-1.21.11 / 26.1+)
+    // =========================================================================
+
     public Result obfuscate(byte[] buffer,
                             int chunkX,
                             int chunkZ,
@@ -217,10 +965,6 @@ public final class ChunkObfuscator {
         return obfuscate(buffer, chunkX, chunkZ, minY, world, settings, null);
     }
 
-    /**
-     * Rewrites the given chunk section buffer for a Bukkit world, honoring
-     * optional player-placed exclusions.
-     */
     public Result obfuscate(byte[] buffer,
                             int chunkX,
                             int chunkZ,
@@ -247,10 +991,6 @@ public final class ChunkObfuscator {
                 defaultWireFormat, playerPlacedExclusions);
     }
 
-    /**
-     * Testable core entry point operating on abstract {@link BlockSource} and
-     * {@link ServerVersion.ChunkWireFormat}.
-     */
     public Result obfuscate(byte[] buffer,
                             int chunkX,
                             int chunkZ,
@@ -266,8 +1006,9 @@ public final class ChunkObfuscator {
     }
 
     /**
-     * Full Zero-GC chunk obfuscation entry point supporting async worker
-     * boundary lookups via {@link ChunkBorderCache}.
+     * Full Zero-GC wire-buffer obfuscation supporting both Mode 1 ({@code HIDE})
+     * and Mode 2 ({@code DECOY}) with precomputed {@link WorldLookupTable} and
+     * {@link ChunkBorderCache}.
      */
     public Result obfuscate(byte[] buffer,
                             UUID worldId,
@@ -281,15 +1022,14 @@ public final class ChunkObfuscator {
                             WorldSettings settings,
                             ServerVersion.ChunkWireFormat format,
                             Set<BlockPos> playerPlacedExclusions) {
-        if (buffer == null || buffer.length == 0 || settings == null || !settings.enabled()
-                || (settings.hiddenBlocks().isEmpty() && !settings.fakeOresEnabled())) {
+        if (buffer == null || buffer.length == 0 || settings == null || !settings.enabled()) {
             return Result.untouched(buffer);
         }
 
-        long[] hiddenMask = hiddenMaskCache.computeIfAbsent(
-                settings, s -> registry.buildHiddenStateMask(s.hiddenBlocks()));
-        boolean checkOres = hiddenMask.length > 0;
-        boolean checkFakes = settings.fakeOresEnabled();
+        World.Environment env = environment == null ? World.Environment.NORMAL : environment;
+        WorldLookupTable table = lookupTable(settings, env);
+        boolean checkOres = table.hasAnyTargets();
+        boolean checkFakes = settings.fakeOresEnabled() && settings.engineMode() != WorldSettings.EngineMode.OFF;
         if (!checkOres && !checkFakes) {
             return Result.untouched(buffer);
         }
@@ -310,7 +1050,6 @@ public final class ChunkObfuscator {
             short blockStateCount = reader.readShort();
             short fluidCount = hasFluidCount ? reader.readShort() : 0;
 
-            int bits = reader.data()[reader.position()] & 0xFF;
             PalettedContainer blockStates = PalettedContainer.decodeBlockStates(reader, prefix);
             int biomeStart = reader.position();
             PalettedContainer.skipRawBiomes(reader, prefix);
@@ -318,13 +1057,11 @@ public final class ChunkObfuscator {
 
             int baseY = minY + (sectionCount << 4);
             boolean inVerticalBounds = baseY + 15 >= settings.minY() && baseY <= settings.maxY();
-            boolean hasOre = inVerticalBounds && checkOres && blockStates.containsAny(hiddenMask);
-            boolean hasHost = inVerticalBounds && checkFakes && blockStates.containsAnyHost(registry);
+            boolean inDecoyBounds = baseY + 15 >= settings.decoyMinY() && baseY <= settings.decoyMaxY();
+            boolean hasOre = inVerticalBounds && checkOres && containsAnyTarget(blockStates, table);
+            boolean hasHost = inDecoyBounds && checkFakes && containsAnyHost(blockStates, table);
             if (hasOre || hasHost) {
                 anyPotentialWork = true;
-            }
-            if (bits == 0 && !hasOre && !hasHost) {
-                // Keep raw section untouched; no entries array allocated.
             }
             scratch.setSection(sectionCount, start, end, biomeStart, end - biomeStart,
                     blockStateCount, fluidCount, baseY, blockStates, hasOre, hasHost);
@@ -338,11 +1075,8 @@ public final class ChunkObfuscator {
         int trailingStart = reader.position();
         int trailingLength = buffer.length - trailingStart;
 
-        World.Environment env = environment == null ? World.Environment.NORMAL : environment;
-
-        // Always update border transparency snapshot cleanly on first read (even before mutation).
         if (borderCache != null && worldId != null) {
-            recordChunkBorders(borderCache, worldId, chunkX, chunkZ, minY, scratch, sectionCount);
+            recordChunkBorders(borderCache, worldId, chunkX, chunkZ, minY, scratch, sectionCount, table);
         }
 
         if (!anyPotentialWork) {
@@ -363,7 +1097,7 @@ public final class ChunkObfuscator {
         ConcealContext ctx = scratch.context;
         ctx.init(scratch.sections, sectionCount, chunkX, chunkZ, minY, maxY, env,
                 externalSource, westEdge, eastEdge, northEdge, southEdge,
-                settings, hiddenMask, playerPlacedExclusions);
+                settings, table, playerPlacedExclusions);
 
         int hiddenCount = concealOres(ctx);
         int fakeCount = checkFakes ? injectFakeOres(ctx) : 0;
@@ -414,48 +1148,68 @@ public final class ChunkObfuscator {
                 concealedBitsetCopy, sectionCount, concealedPackedCopy);
     }
 
+    private static boolean containsAnyTarget(PalettedContainer bs, WorldLookupTable table) {
+        if (!bs.isDirect()) {
+            for (int id : bs.palette()) {
+                if (table.isHiddenTarget(id)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        int[] entries = bs.entries();
+        for (int id : entries) {
+            if (table.isHiddenTarget(id)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean containsAnyHost(PalettedContainer bs, WorldLookupTable table) {
+        if (bs.isDirect()) {
+            return true;
+        }
+        for (int id : bs.palette()) {
+            if (table.isHostRock(id)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private void recordChunkBorders(ChunkBorderCache cache,
                                     UUID worldId,
                                     int chunkX,
                                     int chunkZ,
                                     int minY,
                                     Scratch scratch,
-                                    int sectionCount) {
+                                    int sectionCount,
+                                    WorldLookupTable table) {
         ChunkBorderCache.ChunkEdges edges = new ChunkBorderCache.ChunkEdges(minY, sectionCount);
         for (int s = 0; s < sectionCount; s++) {
             Section sec = scratch.sections[s];
             PalettedContainer bs = sec.blockStates;
             if (bs.bits() == 0) {
                 int singleId = bs.valueAt(0);
-                if (registry.isTransparentId(singleId)) {
-                    for (int ly = 0; ly < 16; ly++) {
-                        for (int c = 0; c < 16; c++) {
-                            edges.markWestTransparent(s, ly, c);
-                            edges.markEastTransparent(s, ly, c);
-                            edges.markNorthTransparent(s, ly, c);
-                            edges.markSouthTransparent(s, ly, c);
-                        }
-                    }
+                if (!table.isOccludingSolid(singleId)) {
+                    markEntireSectionWallTransparent(edges, s);
                 }
                 continue;
             }
             for (int ly = 0; ly < 16; ly++) {
                 int yBase = ly << 8;
                 for (int c = 0; c < 16; c++) {
-                    // West: x=0, z=c
-                    if (registry.isTransparentId(bs.valueAt(yBase | (c << 4)))) {
+                    if (!table.isOccludingSolid(bs.valueAt(yBase | (c << 4)))) {
                         edges.markWestTransparent(s, ly, c);
                     }
-                    // East: x=15, z=c
-                    if (registry.isTransparentId(bs.valueAt(yBase | (c << 4) | 15))) {
+                    if (!table.isOccludingSolid(bs.valueAt(yBase | (c << 4) | 15))) {
                         edges.markEastTransparent(s, ly, c);
                     }
-                    // North: z=0, x=c
-                    if (registry.isTransparentId(bs.valueAt(yBase | c))) {
+                    if (!table.isOccludingSolid(bs.valueAt(yBase | c))) {
                         edges.markNorthTransparent(s, ly, c);
                     }
-                    // South: z=15, x=c
-                    if (registry.isTransparentId(bs.valueAt(yBase | (15 << 4) | c))) {
+                    if (!table.isOccludingSolid(bs.valueAt(yBase | (15 << 4) | c))) {
                         edges.markSouthTransparent(s, ly, c);
                     }
                 }
@@ -465,7 +1219,8 @@ public final class ChunkObfuscator {
     }
 
     private int concealOres(ConcealContext ctx) {
-        if (ctx.hiddenMask.length == 0) {
+        WorldLookupTable table = ctx.table;
+        if (!table.hasAnyTargets()) {
             return 0;
         }
 
@@ -486,7 +1241,7 @@ public final class ChunkObfuscator {
                     continue;
                 }
                 int id = bs.valueAt(i);
-                if (!BlockStateRegistry.matchesMask(ctx.hiddenMask, id)) {
+                if (!table.isHiddenTarget(id)) {
                     continue;
                 }
                 if (checkExclusions) {
@@ -542,7 +1297,6 @@ public final class ChunkObfuscator {
                     }
                 }
                 if (!veinBuried && ctx.externalSource != null) {
-                    // Check across chunk borders when vein touches a chunk wall.
                     veinBuried = hasBuriedExternalVeinMember(ctx, veinLen, targetMat);
                 }
                 if (veinBuried) {
@@ -654,7 +1408,6 @@ public final class ChunkObfuscator {
                 if (!externalVisited.add(extSeed)) {
                     continue;
                 }
-                // Check if this external ore member is buried.
                 boolean extBuried = true;
                 for (int[] subOffset : OFFSETS) {
                     int sx = nx + subOffset[0];
@@ -699,6 +1452,7 @@ public final class ChunkObfuscator {
         int lx = idx & 15;
         int ly = (idx >> 8) & 15;
         int lz = (idx >> 4) & 15;
+        WorldLookupTable table = ctx.table;
 
         for (int[] offset : OFFSETS) {
             int nlx = lx + offset[0];
@@ -714,18 +1468,16 @@ public final class ChunkObfuscator {
             }
             int wy = ctx.minY + (ns << 4) + nly;
             if (wy < ctx.minY || (ctx.maxY > ctx.minY && wy >= ctx.maxY)) {
-                // World floor (bedrock/void) or sky limit never exposes ores downward.
                 continue;
             }
             if (nlx >= 0 && nlx <= 15 && nlz >= 0 && nlz <= 15 && ns >= 0 && ns < ctx.sectionCount) {
                 int nid = ctx.sections[ns].blockStates.valueAt((nly << 8) | (nlz << 4) | nlx);
-                if (registry.isTransparentId(nid)) {
+                if (!table.isOccludingSolid(nid)) {
                     return false;
                 }
                 continue;
             }
 
-            // Boundary check: first try lock-free ChunkBorderCache, then externalSource.
             if (isExternalTransparent(ctx, nlx, wy, nlz, forFakeOre)) {
                 return false;
             }
@@ -763,8 +1515,6 @@ public final class ChunkObfuscator {
                 return isTransparent(ext);
             }
         }
-        // Unverified neighbor off-main-thread: protect real ores conservatively,
-        // never expose fake decoys on unverified borders.
         return forFakeOre;
     }
 
@@ -774,17 +1524,11 @@ public final class ChunkObfuscator {
         Section sec = ctx.sections[s];
         PalettedContainer bs = sec.blockStates;
         int oldId = bs.valueAt(idx);
-        Material original = registry.materialOf(oldId);
         int wx = ctx.originX + (idx & 15);
         int wy = sec.baseY + ((idx >> 8) & 15);
         int wz = ctx.originZ + ((idx >> 4) & 15);
 
-        Material camouflage = Camouflage.forOre(ctx.settings, ctx.environment, original,
-                wx, wy, wz, sessionSalt);
-        if (camouflage == null) {
-            return false;
-        }
-        int camouflageId = registry.idOf(camouflage);
+        int camouflageId = ctx.table.replacementFor(oldId, wx, wy, wz, sessionSalt);
         if (camouflageId < 0 || oldId == camouflageId) {
             return false;
         }
@@ -799,6 +1543,14 @@ public final class ChunkObfuscator {
     }
 
     private int injectFakeOres(ConcealContext ctx) {
+        WorldSettings settings = ctx.settings;
+        WorldLookupTable table = ctx.table;
+        int decoyMinY = settings.decoyMinY();
+        int decoyMaxY = settings.decoyMaxY();
+        int maxClusterSize = settings.maxDecoyClusterSize();
+        double clusterScale = maxClusterSize <= 1 ? 1.0 : (maxClusterSize == 2 ? 1.6 : (maxClusterSize == 3 ? 2.1 : 2.5));
+        int seedThreshold = Math.max(1, (int) Math.round((settings.fakeOreDensity() / clusterScale) * 65536.0));
+
         int fakeCount = 0;
         for (int s = 0; s < ctx.sectionCount; s++) {
             Section sec = ctx.sections[s];
@@ -807,41 +1559,76 @@ public final class ChunkObfuscator {
             }
             for (int i = 0; i < 4096; i++) {
                 int packed = (s << 12) | i;
-                if (ctx.isOreBit(packed) || ctx.isConcealedBit(packed)) {
+                if (ctx.isOreBit(packed) || ctx.isConcealedBit(packed) || ctx.isDecoyBit(packed)) {
                     continue;
                 }
                 int id = sec.blockStates.valueAt(i);
-                if (!registry.isHostId(id)) {
+                if (!table.isHostRock(id)) {
                     continue;
                 }
-                int y = sec.baseY + ((i >> 8) & 15);
-                if (y < ctx.settings.minY() || y > ctx.settings.maxY()) {
+                int ly = (i >> 8) & 15;
+                int y = sec.baseY + ly;
+                if (y < decoyMinY || y > decoyMaxY) {
                     continue;
                 }
-                Material hostMat = registry.materialOf(id);
-                if (!Camouflage.isHostBlock(hostMat, ctx.environment)) {
+                int lx = i & 15;
+                int lz = (i >> 4) & 15;
+                int wx = ctx.originX + lx;
+                int wz = ctx.originZ + lz;
+                long hash = Camouflage.mix64(wx, y, wz, sessionSalt ^ DECOY_SEED_SALT);
+                if ((int) (hash & 0xFFFF) >= seedThreshold) {
                     continue;
                 }
-                int wx = ctx.originX + (i & 15);
-                int wz = ctx.originZ + ((i >> 4) & 15);
-                Material fakeOre = Camouflage.fakeOreFor(
-                        ctx.settings, ctx.environment, hostMat, wx, y, wz, sessionSalt);
-                if (fakeOre == null) {
-                    continue;
-                }
-                int fakeId = registry.idOf(fakeOre);
+                int fakeId = table.decoyStateIdFor(id, y, hash >>> 16);
                 if (fakeId < 0 || fakeId == id) {
                     continue;
                 }
                 if (!isBuriedPrimitive(ctx, packed, true)) {
                     continue;
                 }
-                if (sec.blockStates.bits() == 0) {
-                    sec.blockStates = sec.blockStates.ensureMutable();
+
+                long shapeHash = Camouflage.mix64(wx, y, wz, sessionSalt ^ DECOY_SHAPE_SALT);
+                int[][] offsets = Camouflage.decoyClusterShape(shapeHash, maxClusterSize);
+                for (int[] off : offsets) {
+                    int tlx = lx + off[0];
+                    int tly = ly + off[1];
+                    int tlz = lz + off[2];
+                    int ts = s;
+                    if (tly < 0) {
+                        ts--;
+                        tly += 16;
+                    } else if (tly >= 16) {
+                        ts++;
+                        tly -= 16;
+                    }
+                    if (tlx < 0 || tlx > 15 || tlz < 0 || tlz > 15 || ts < 0 || ts >= ctx.sectionCount) {
+                        continue;
+                    }
+                    Section tSec = ctx.sections[ts];
+                    int twy = tSec.baseY + tly;
+                    if (twy < decoyMinY || twy > decoyMaxY) {
+                        continue;
+                    }
+                    int tIdx = (tly << 8) | (tlz << 4) | tlx;
+                    int tPacked = (ts << 12) | tIdx;
+                    if (ctx.isOreBit(tPacked) || ctx.isConcealedBit(tPacked) || ctx.isDecoyBit(tPacked)) {
+                        continue;
+                    }
+                    int curId = tSec.blockStates.valueAt(tIdx);
+                    if (!table.isHostRock(curId) || curId == fakeId) {
+                        continue;
+                    }
+                    if (!isBuriedPrimitive(ctx, tPacked, true)) {
+                        continue;
+                    }
+                    if (tSec.blockStates.bits() == 0) {
+                        tSec.blockStates = tSec.blockStates.ensureMutable();
+                    }
+                    tSec.blockStates.replaceValue(tIdx, fakeId);
+                    tSec.modified = true;
+                    ctx.markDecoy(tPacked);
+                    fakeCount++;
                 }
-                sec.blockStates.replaceValue(i, fakeId);
-                sec.modified = true;
-                fakeCount++;
             }
         }
         return fakeCount;
@@ -860,13 +1647,13 @@ public final class ChunkObfuscator {
         return Camouflage.forOre(settings, environment, x, y, z, sessionSalt);
     }
 
-    /**
-     * Checks whether the given material lets light and sight through or does
-     * not form a full opaque cube.
-     */
     public static boolean isTransparent(Material material) {
         return BlockStateRegistry.isTransparentMaterial(material);
     }
+
+    // =========================================================================
+    //  Thread-Local Zero-GC Scratch Buffers
+    // =========================================================================
 
     private static final class Section {
         int rawStart;
@@ -887,6 +1674,13 @@ public final class ChunkObfuscator {
         final ConcealContext context = new ConcealContext();
         final ByteCursor encodeCursor = new ByteCursor(new byte[65536]);
 
+        Chunk_v1_18[] colSections = new Chunk_v1_18[32];
+        DataPalette[] colPalettes = new DataPalette[32];
+        boolean[] colHasOre = new boolean[32];
+        boolean[] colHasStorage = new boolean[32];
+        boolean[] colHasHost = new boolean[32];
+        final ColumnContext colContext = new ColumnContext();
+
         Scratch() {
             for (int i = 0; i < sections.length; i++) {
                 sections[i] = new Section();
@@ -902,6 +1696,17 @@ public final class ChunkObfuscator {
             for (int i = oldLen; i < needed; i++) {
                 sections[i] = new Section();
             }
+        }
+
+        void prepareColumnSections(int needed) {
+            if (needed <= colSections.length) {
+                return;
+            }
+            colSections = new Chunk_v1_18[needed];
+            colPalettes = new DataPalette[needed];
+            colHasOre = new boolean[needed];
+            colHasStorage = new boolean[needed];
+            colHasHost = new boolean[needed];
         }
 
         void setSection(int index,
@@ -931,6 +1736,164 @@ public final class ChunkObfuscator {
         }
     }
 
+    private static final class ColumnContext {
+        Chunk_v1_18[] sections;
+        DataPalette[] palettes;
+        boolean[] hasOre;
+        boolean[] hasStorage;
+        boolean[] hasHost;
+        int sectionCount;
+        int originX;
+        int originZ;
+        int minY;
+        int maxY;
+        WorldLookupTable table;
+        WorldSettings settings;
+        ChunkBorderCache.ChunkEdges westEdge;
+        ChunkBorderCache.ChunkEdges eastEdge;
+        ChunkBorderCache.ChunkEdges northEdge;
+        ChunkBorderCache.ChunkEdges southEdge;
+        double playerX;
+        double playerY;
+        double playerZ;
+        boolean hasPlayerPos;
+        Set<BlockPos> playerPlacedExclusions;
+
+        int[] orePositions = new int[512];
+        int oreCount;
+        long[] concealedStoragePacked = new long[64];
+        int concealedStorageCount;
+
+        long[] oreBitset = new long[32 * 64];
+        long[] visitedBitset = new long[32 * 64];
+        long[] concealedBitset = new long[32 * 64];
+        long[] decoyBitset = new long[32 * 64];
+
+        final int[] bfsQueue = new int[VeinGrouper.DEFAULT_MAX_VEIN_SIZE];
+        final int[] veinBuf = new int[VeinGrouper.DEFAULT_MAX_VEIN_SIZE];
+
+        void init(Chunk_v1_18[] sections,
+                  DataPalette[] palettes,
+                  boolean[] hasOre,
+                  boolean[] hasStorage,
+                  boolean[] hasHost,
+                  int sectionCount,
+                  int chunkX,
+                  int chunkZ,
+                  int minY,
+                  int maxY,
+                  WorldLookupTable table,
+                  WorldSettings settings,
+                  ChunkBorderCache.ChunkEdges westEdge,
+                  ChunkBorderCache.ChunkEdges eastEdge,
+                  ChunkBorderCache.ChunkEdges northEdge,
+                  ChunkBorderCache.ChunkEdges southEdge,
+                  double playerX,
+                  double playerY,
+                  double playerZ,
+                  boolean hasPlayerPos,
+                  Set<BlockPos> playerPlacedExclusions) {
+            this.sections = sections;
+            this.palettes = palettes;
+            this.hasOre = hasOre;
+            this.hasStorage = hasStorage;
+            this.hasHost = hasHost;
+            this.sectionCount = sectionCount;
+            this.originX = chunkX << 4;
+            this.originZ = chunkZ << 4;
+            this.minY = minY;
+            this.maxY = maxY;
+            this.table = table;
+            this.settings = settings;
+            this.westEdge = westEdge;
+            this.eastEdge = eastEdge;
+            this.northEdge = northEdge;
+            this.southEdge = southEdge;
+            this.playerX = playerX;
+            this.playerY = playerY;
+            this.playerZ = playerZ;
+            this.hasPlayerPos = hasPlayerPos;
+            this.playerPlacedExclusions = playerPlacedExclusions;
+            this.oreCount = 0;
+            this.concealedStorageCount = 0;
+
+            int wordsNeeded = sectionCount * 64;
+            if (wordsNeeded > oreBitset.length) {
+                oreBitset = new long[wordsNeeded];
+                visitedBitset = new long[wordsNeeded];
+                concealedBitset = new long[wordsNeeded];
+                decoyBitset = new long[wordsNeeded];
+            } else {
+                Arrays.fill(oreBitset, 0, wordsNeeded, 0L);
+                Arrays.fill(visitedBitset, 0, wordsNeeded, 0L);
+                Arrays.fill(concealedBitset, 0, wordsNeeded, 0L);
+                Arrays.fill(decoyBitset, 0, wordsNeeded, 0L);
+            }
+        }
+
+        void addOre(int packed) {
+            if (oreCount == orePositions.length) {
+                orePositions = Arrays.copyOf(orePositions, orePositions.length * 2);
+            }
+            orePositions[oreCount++] = packed;
+        }
+
+        void recordConcealedStorage(int wx, int wy, int wz) {
+            if (concealedStorageCount == concealedStoragePacked.length) {
+                concealedStoragePacked = Arrays.copyOf(concealedStoragePacked, concealedStoragePacked.length * 2);
+            }
+            concealedStoragePacked[concealedStorageCount++] = HiddenStorageTracker.packPos(wx, wy, wz);
+        }
+
+        void markIsOre(int packed) {
+            oreBitset[packed >>> 6] |= (1L << (packed & 63));
+        }
+
+        boolean isOreBit(int packed) {
+            return (oreBitset[packed >>> 6] & (1L << (packed & 63))) != 0L;
+        }
+
+        void markVisited(int packed) {
+            visitedBitset[packed >>> 6] |= (1L << (packed & 63));
+        }
+
+        boolean isVisited(int packed) {
+            return (visitedBitset[packed >>> 6] & (1L << (packed & 63))) != 0L;
+        }
+
+        void markConcealed(int packed) {
+            concealedBitset[packed >>> 6] |= (1L << (packed & 63));
+        }
+
+        boolean isConcealedBit(int packed) {
+            return (concealedBitset[packed >>> 6] & (1L << (packed & 63))) != 0L;
+        }
+
+        void markDecoy(int packed) {
+            decoyBitset[packed >>> 6] |= (1L << (packed & 63));
+        }
+
+        boolean isDecoyBit(int packed) {
+            return (decoyBitset[packed >>> 6] & (1L << (packed & 63))) != 0L;
+        }
+
+        boolean isConcealedAtLocal(int lx, int wy, int lz) {
+            if (lx < 0 || lx > 15 || lz < 0 || lz > 15) {
+                return false;
+            }
+            int relY = wy - minY;
+            if (relY < 0) {
+                return false;
+            }
+            int s = relY >> 4;
+            if (s < 0 || s >= sectionCount) {
+                return false;
+            }
+            int packed = packSectionIndex(s, lx, relY & 15, lz);
+            return isConcealedBit(packed);
+        }
+    }
+
     private static final class ConcealContext {
         Section[] sections;
         int sectionCount;
@@ -945,7 +1908,7 @@ public final class ChunkObfuscator {
         ChunkBorderCache.ChunkEdges northEdge;
         ChunkBorderCache.ChunkEdges southEdge;
         WorldSettings settings;
-        long[] hiddenMask;
+        WorldLookupTable table;
         Set<BlockPos> playerPlacedExclusions;
 
         int[] orePositions = new int[512];
@@ -956,6 +1919,7 @@ public final class ChunkObfuscator {
         long[] oreBitset = new long[32 * 64];
         long[] visitedBitset = new long[32 * 64];
         long[] concealedBitset = new long[32 * 64];
+        long[] decoyBitset = new long[32 * 64];
 
         final int[] bfsQueue = new int[VeinGrouper.DEFAULT_MAX_VEIN_SIZE];
         final int[] veinBuf = new int[VeinGrouper.DEFAULT_MAX_VEIN_SIZE];
@@ -973,12 +1937,12 @@ public final class ChunkObfuscator {
                   ChunkBorderCache.ChunkEdges northEdge,
                   ChunkBorderCache.ChunkEdges southEdge,
                   WorldSettings settings,
-                  long[] hiddenMask,
+                  WorldLookupTable table,
                   Set<BlockPos> playerPlacedExclusions) {
             this.sections = sections;
             this.sectionCount = sectionCount;
-            this.originX = chunkX * 16;
-            this.originZ = chunkZ * 16;
+            this.originX = chunkX << 4;
+            this.originZ = chunkZ << 4;
             this.minY = minY;
             this.maxY = maxY;
             this.environment = environment;
@@ -988,7 +1952,7 @@ public final class ChunkObfuscator {
             this.northEdge = northEdge;
             this.southEdge = southEdge;
             this.settings = settings;
-            this.hiddenMask = hiddenMask;
+            this.table = table;
             this.playerPlacedExclusions = playerPlacedExclusions;
             this.oreCount = 0;
             this.hiddenCount = 0;
@@ -998,10 +1962,12 @@ public final class ChunkObfuscator {
                 oreBitset = new long[wordsNeeded];
                 visitedBitset = new long[wordsNeeded];
                 concealedBitset = new long[wordsNeeded];
+                decoyBitset = new long[wordsNeeded];
             } else {
                 Arrays.fill(oreBitset, 0, wordsNeeded, 0L);
                 Arrays.fill(visitedBitset, 0, wordsNeeded, 0L);
                 Arrays.fill(concealedBitset, 0, wordsNeeded, 0L);
+                Arrays.fill(decoyBitset, 0, wordsNeeded, 0L);
             }
         }
 
@@ -1038,6 +2004,14 @@ public final class ChunkObfuscator {
 
         boolean isConcealedBit(int packed) {
             return (concealedBitset[packed >>> 6] & (1L << (packed & 63))) != 0L;
+        }
+
+        void markDecoy(int packed) {
+            decoyBitset[packed >>> 6] |= (1L << (packed & 63));
+        }
+
+        boolean isDecoyBit(int packed) {
+            return (decoyBitset[packed >>> 6] & (1L << (packed & 63))) != 0L;
         }
     }
 }
